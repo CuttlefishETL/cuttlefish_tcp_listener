@@ -74,7 +74,7 @@ impl TcpExecutor {
 
 impl Executor for TcpExecutor {
     fn start(&mut self) -> Result<(), PluginError> {
-        eprintln!("[TcpPlugin] start() ENTERED for {}", self.name);
+        //eprintln!("[TcpPlugin] start() ENTERED for {}", self.name);
         if self.running.load(Ordering::SeqCst) { return Ok(()); }
         self.config.emit_warnings();
 
@@ -84,11 +84,11 @@ impl Executor for TcpExecutor {
         listener.set_nonblocking(true).map_err(|e| {
             PluginError::InitError(format!("set_nonblocking: {}", e))
         })?;
-        eprintln!("[TcpPlugin] start(): bound {}", self.config.bind_addr);
+        //eprintln!("[TcpPlugin] start(): bound {}", self.config.bind_addr);
 
         let handle = Arc::new(TcpHandle { name: self.name.clone(), stats: self.stats.clone() });
         register_handle(&self.name, handle);
-        eprintln!("[TcpPlugin] start(): handle registered");
+        //eprintln!("[TcpPlugin] start(): handle registered");
 
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let name_t = self.name.clone();
@@ -99,16 +99,16 @@ impl Executor for TcpExecutor {
         let stats_t = self.stats.clone();
 
         // Как в Kafka: self.runtime.spawn_blocking(...)
-        eprintln!("[TcpPlugin] start(): calling spawn_blocking");
+        //eprintln!("[TcpPlugin] start(): calling spawn_blocking");
         let task = self.runtime.spawn_blocking(move || {
             accept_loop_blocking(name_t, config_t, listener, shutdown_t, sender_t, running_t, stats_t);
         });
-        eprintln!("[TcpPlugin] start(): spawn_blocking returned");
+        //eprintln!("[TcpPlugin] start(): spawn_blocking returned");
 
         if let Ok(mut g) = self.shutdown.lock() { *g = Some(shutdown_flag); }
         if let Ok(mut g) = self.task.lock() { *g = Some(task); }
         self.running.store(true, Ordering::SeqCst);
-        eprintln!("[TcpPlugin] start() EXIT OK");
+        //eprintln!("[TcpPlugin] start() EXIT OK");
         Ok(())
     }
 
@@ -147,18 +147,18 @@ fn accept_loop_blocking(
     running: Arc<AtomicBool>,
     stats: Arc<TcpStats>,
 ) {
-    eprintln!("[TcpPlugin] accept_loop started: {}", name);
+    //eprintln!("[TcpPlugin] accept_loop started: {}", name);
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
-            eprintln!("[TcpPlugin] accept_loop: shutdown");
+            //eprintln!("[TcpPlugin] accept_loop: shutdown");
             break;
         }
         match listener.accept() {
             Ok((stream, peer)) => {
                 stats.total_connections.fetch_add(1, Ordering::SeqCst);
                 stats.active_connections.fetch_add(1, Ordering::SeqCst);
-                eprintln!("[TcpPlugin] accept_loop: client {}", peer);
+                //eprintln!("[TcpPlugin] accept_loop: client {}", peer);
 
                 let name_c = name.clone();
                 let config_c = config.clone();
@@ -183,7 +183,7 @@ fn accept_loop_blocking(
     }
 
     running.store(false, Ordering::SeqCst);
-    eprintln!("[TcpPlugin] accept_loop finished: {}", name);
+    //eprintln!("[TcpPlugin] accept_loop finished: {}", name);
 }
 
 fn handle_conn(
@@ -210,7 +210,7 @@ fn handle_conn(
                     let s = String::from_utf8_lossy(&line);
                     let t = s.trim_end_matches(['\r', '\n']);
                     if t.is_empty() { continue; }
-                    
+
                     if (t.len() as u64) > config.max_line_len {
                         warn!(peer = %peer, len = t.len(), "line too long");
                         let _ = stream.write_all(b"ERR: too long\n");
@@ -218,7 +218,7 @@ fn handle_conn(
                         continue;
                     }
                     stats.total_lines.fetch_add(1, Ordering::SeqCst);
-                    eprintln!("[TcpPlugin] line from {}: {}", peer, t);
+                    //eprintln!("[TcpPlugin] line from {}: {}", peer, t);
 
                     let (tx, rx) = oneshot::channel();
                     let req = PluginRequest::ExecuteLua {
@@ -267,5 +267,5 @@ fn handle_conn(
         }
     }
     stats.active_connections.fetch_sub(1, Ordering::SeqCst);
-    eprintln!("[TcpPlugin] conn {} closed", peer);
+    //eprintln!("[TcpPlugin] conn {} closed", peer);
 }
