@@ -20,6 +20,7 @@
 
 mod config;
 mod executor;
+mod host_api;
 
 use std::ffi::{c_char, c_void, CStr};
 use std::panic::{self, AssertUnwindSafe};
@@ -222,6 +223,48 @@ unsafe fn handle_stats(connector: &TcpConnector) -> *mut c_void {
 // =============================================================================
 // C-ABI: plugin_exports
 // =============================================================================
+// =============================================================================
+// C-ABI: create_plugin / destroy_plugin
+// =============================================================================
+
+/// Создаёт инстанс плагина.
+///
+/// # ABI
+///
+/// `Box<dyn Plugin>` — fat pointer (16 байт: data + vtable). Через
+/// thin `*mut c_void` (8 байт) его передать напрямую нельзя — vtable
+/// потеряется, и сервер при вызове `.name()` / любого метода трейта
+/// упадёт с access violation по мусорному адресу.
+///
+/// Используем **double indirection**: в куче лежит `Box<dyn Plugin>`
+/// (16 байт), наружу возвращается thin-указатель на него. Парная
+/// `destroy_plugin` восстанавливает `Box<Box<dyn Plugin>>`.
+///
+/// # Контракт с сервером
+///
+/// Сервер должен интерпретировать возвращённый указатель как
+/// `*mut Box<dyn Plugin>` и затем разыменовать: `*ptr` даёт
+/// `Box<dyn Plugin>`, у которого vtable валиден.
+#[unsafe(no_mangle)]
+pub extern "C" fn create_plugin() -> *mut c_void {
+    let plugin: Box<dyn Plugin> = Box::new(TcpPlugin::new());
+    let boxed: Box<Box<dyn Plugin>> = Box::new(plugin);
+    Box::into_raw(boxed) as *mut c_void
+}
+
+/// Уничтожает инстанс, созданный `create_plugin`.
+///
+/// # Safety
+///
+/// `ptr` — указатель, ранее полученный из `create_plugin`, либо `null`.
+/// Повторное освобождение запрещено.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn destroy_plugin(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    let _ = Box::from_raw(ptr as *mut Box<dyn Plugin>);
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn plugin_exports() -> *const PluginExports {
@@ -260,8 +303,23 @@ pub extern "C" fn plugin_exports() -> *const PluginExports {
 // =============================================================================
 // ПЛАГИН
 // =============================================================================
+pub struct TcpPlugin {
+    init_count: u32,
+}
 
-pub struct TcpPlugin;
+impl TcpPlugin {
+    pub fn new() -> Self {
+        Self { init_count: 0 }
+    }
+}
+
+impl Default for TcpPlugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<TcpPlugin>() > 0);
 
 impl Plugin for TcpPlugin {
     fn name(&self) -> &str {
@@ -317,8 +375,8 @@ impl Plugin for TcpPlugin {
             );
 
         let mut registry = lock_ignore_poison_rw(&store.registry);
-        registry.insert("sql_executor".to_string(), template);
-        info!("SQL connector template registered");
+        registry.insert("tcp_listener".to_string(), template);
+        info!("Tcp listener template registered");
 
         Ok(())
     }
@@ -341,15 +399,17 @@ impl Plugin for TcpPlugin {
     }
 
     fn init(&mut self) -> Result<(), PluginError> {
-        info!("TcpPlugin initialized");
+        self.init_count += 1;
+        info!(init_count = self.init_count, "TcpPlugin initialized");
         Ok(())
     }
 
     fn cleanup(&mut self) -> Result<(), PluginError> {
         executor::clear_handles();
-        info!("TcpPlugin cleaned up");
+        info!(init_count = self.init_count, "TcpPlugin cleaned up");
         Ok(())
     }
+
 }
 
 fn lock_ignore_poison_rw<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
@@ -361,3 +421,4 @@ fn lock_ignore_poison_rw<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
         }
     }
 }
+
