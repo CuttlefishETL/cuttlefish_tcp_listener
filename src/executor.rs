@@ -178,6 +178,28 @@ pub struct TcpExecutor {
 }
 
 impl TcpExecutor {
+    pub fn new(
+        name: String,
+        config: TcpConfig,
+        sender: PluginSender,
+        runtime: Handle,
+    ) -> Self {
+        Self {
+            name,
+            config,
+            sender,
+            runtime,
+            shutdown: Mutex::new(None),
+            task: Mutex::new(None),
+            running: Arc::new(AtomicBool::new(false)),
+            stats: Arc::new(TcpStats::default()),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     fn bind_listener(&self) -> Result<TcpListener, PluginError> {
         // 1) Бинд и nonblocking — синхронно, чтобы ошибки вернулись из start().
         let std_listener = std::net::TcpListener::bind(&self.config.bind_addr)
@@ -202,8 +224,8 @@ impl TcpExecutor {
                 "failed to create tokio listener: {}", e
             )))
     }
-}
 
+}
 
 impl Executor for TcpExecutor {
     fn start(&mut self) -> Result<(), PluginError> {

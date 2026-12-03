@@ -23,7 +23,7 @@ mod executor;
 
 use std::ffi::{c_char, c_void, CStr};
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
 
 use cuttlefish::connectors::templates::Direction;
 use cuttlefish::connectors::{ConnectorStore, ConnectorTemplate, DataType, ParamMeta};
@@ -316,35 +316,48 @@ impl Plugin for TcpPlugin {
                     .order(5),
             );
 
-        // API ConnectorStore может отличаться в вашей версии cuttlefish.
-        // Замените на соответствующий метод (register / add_template / insert).
-        store.register(CONNECTOR_TYPE_NAME, template)?;
+        let mut registry = lock_ignore_poison_rw(&store.registry);
+        registry.insert("sql_executor".to_string(), template);
+        info!("SQL connector template registered");
+
         Ok(())
     }
 
     fn create_executor(
         &self,
-        instance: &cuttlefish::connectors::ConnectorInstance,
-        sender: PluginSender,
-        runtime: Handle,
-    ) -> Result<Box<dyn Executor>, PluginError> {
-        let config = TcpConfig::from_params(&instance.params)?;
-        Ok(Box::new(TcpExecutor::new(
-            instance.name.clone(),
+        connector_name: &str,
+        params: &serde_yaml::Value,
+        api_sender: PluginSender,
+        runtime_handle: Handle,
+    ) -> Result<Option<Box<dyn Executor>>, PluginError> {
+        let config = TcpConfig::from_params(params)?;
+        let executor = TcpExecutor::new(
+            connector_name.to_string(),
             config,
-            sender,
-            runtime,
-        )))
+            api_sender,
+            runtime_handle,
+        );
+        Ok(Some(Box::new(executor)))
     }
 
-    fn init(&self) -> Result<(), PluginError> {
+    fn init(&mut self) -> Result<(), PluginError> {
         info!("TcpPlugin initialized");
         Ok(())
     }
 
-    fn cleanup(&self) -> Result<(), PluginError> {
+    fn cleanup(&mut self) -> Result<(), PluginError> {
         executor::clear_handles();
         info!("TcpPlugin cleaned up");
         Ok(())
+    }
+}
+
+fn lock_ignore_poison_rw<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    match lock.write() {
+        Ok(g) => g,
+        Err(poisoned) => {
+            warn!("RwLock was poisoned (write), recovering");
+            poisoned.into_inner()
+        }
     }
 }
