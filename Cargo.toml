@@ -1,0 +1,15 @@
+[package]
+name = "tcp_listener_plugin_1"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cuttlefish = { path = "../xml_docs_converter_test2" }
+
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "macros"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "1"
+tracing = "0.1"

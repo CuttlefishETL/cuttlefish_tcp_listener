@@ -1,0 +1,350 @@
+//! Плагин `TcpPlugin` — источник событий из TCP.
+//!
+//! Слушает TCP-порт, построчно читает данные и на каждую строку
+//! выполняет Lua-скрипт через ядро (`PluginRequest::ExecuteLua`).
+//! Коннектор имеет направление `Direction::Source`.
+//!
+//! # C-ABI
+//!
+//! Единственный объект для Lua — `TcpConnector` с единственным
+//! методом `stats()`. Методы commit/pause/resume/lag из Kafka-версии
+//! удалены: в TCP-модели нет offset'ов и партиций.
+//!
+//! # Порядок вызовов ядром
+//!
+//! 1. `create_plugin()`
+//! 2. `Plugin::register_connectors`
+//! 3. `Plugin::init`
+//! 4. `Plugin::create_executor` → `Executor::start`/`stop`
+//! 5. Lua `get_connector(name)` → `create_object` → `call_method("stats")`
+
+mod config;
+mod executor;
+
+use std::ffi::{c_char, c_void, CStr};
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
+
+use cuttlefish::connectors::templates::Direction;
+use cuttlefish::connectors::{ConnectorStore, ConnectorTemplate, DataType, ParamMeta};
+use cuttlefish::plugin_system::c_interface::{
+    MethodEntry, ObjectType, PluginExports, ValueType, TYPE_TABLE,
+};
+use cuttlefish::plugin_system::{Executor, Plugin, PluginError, PluginSender};
+use serde_json::json;
+use tokio::runtime::Handle;
+use tracing::{error, info, warn};
+
+use crate::config::{TcpConfig, CONNECTOR_TYPE_NAME, PLUGIN_NAME, PLUGIN_VERSION, TYPE_CONNECTOR};
+use crate::executor::{get_handle, TcpExecutor, TcpHandle};
+
+// =============================================================================
+// C-ABI: СТРУКТУРЫ
+// =============================================================================
+
+#[repr(C)]
+struct TcpConnector {
+    type_id: i32,
+    handle: Arc<TcpHandle>,
+}
+
+#[repr(C)]
+struct TcpTable {
+    type_id: i32,
+    data: serde_json::Value,
+}
+
+fn make_table_ptr(data: serde_json::Value) -> *mut c_void {
+    Box::into_raw(Box::new(TcpTable {
+        type_id: TYPE_TABLE,
+        data,
+    })) as *mut c_void
+}
+
+fn make_error_ptr(msg: impl Into<String>) -> *mut c_void {
+    make_table_ptr(json!({ "error": msg.into() }))
+}
+
+fn extract_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic payload>".to_string()
+    }
+}
+
+// =============================================================================
+// C-ABI: create_object
+// =============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn create_object(
+    connector_name: *const c_char,
+    out_type_id: *mut i32,
+) -> *mut c_void {
+    if connector_name.is_null() || out_type_id.is_null() {
+        return std::ptr::null_mut();
+    }
+    let name = match CStr::from_ptr(connector_name).to_str() {
+        Ok(s) => s,
+        Err(_) => {
+            error!("create_object: connector_name is not valid UTF-8");
+            return std::ptr::null_mut();
+        }
+    };
+    let handle = match get_handle(name) {
+        Some(h) => h,
+        None => return std::ptr::null_mut(),
+    };
+    let obj = Box::new(TcpConnector {
+        type_id: TYPE_CONNECTOR,
+        handle,
+    });
+    *out_type_id = TYPE_CONNECTOR;
+    Box::into_raw(obj) as *mut c_void
+}
+
+// =============================================================================
+// C-ABI: get_object_type
+// =============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn get_object_type(obj: *mut c_void) -> i32 {
+    if obj.is_null() {
+        return -1;
+    }
+    *(obj as *const i32)
+}
+
+// =============================================================================
+// C-ABI: destroy_object
+// =============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn destroy_object(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    let type_id = *(obj as *const i32);
+    match type_id {
+        TYPE_CONNECTOR => {
+            let _ = Box::from_raw(obj as *mut TcpConnector);
+        }
+        TYPE_TABLE => {
+            let _ = Box::from_raw(obj as *mut TcpTable);
+        }
+        _ => {
+            warn!(type_id, "destroy_object: unknown type_id");
+        }
+    }
+}
+
+// =============================================================================
+// C-ABI: call_method
+// =============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn call_method(
+    obj: *mut c_void,
+    method_index: i32,
+    arg_count: i32,
+    arg_types: *const ValueType,
+    arg_values: *const *const c_void,
+) -> *mut c_void {
+    let obj_addr = obj as usize;
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        call_method_inner(obj, method_index, arg_count, arg_types, arg_values)
+    }));
+    match result {
+        Ok(ptr) => ptr,
+        Err(payload) => {
+            let message = extract_panic_message(payload);
+            error!(
+                method_index,
+                obj_addr = format_args!("0x{:x}", obj_addr),
+                panic_message = %message,
+                "PANIC caught in call_method"
+            );
+            make_error_ptr(format!("internal panic: {}", message))
+        }
+    }
+}
+
+unsafe fn call_method_inner(
+    obj: *mut c_void,
+    method_index: i32,
+    _arg_count: i32,
+    _arg_types: *const ValueType,
+    _arg_values: *const *const c_void,
+) -> *mut c_void {
+    if obj.is_null() {
+        return std::ptr::null_mut();
+    }
+    let type_id = *(obj as *const i32);
+    if type_id != TYPE_CONNECTOR {
+        return std::ptr::null_mut();
+    }
+    let connector = &*(obj as *const TcpConnector);
+    match method_index {
+        0 => handle_stats(connector),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+// =============================================================================
+// C-ABI: обработчики методов
+// =============================================================================
+
+/// `stats()` — снимок счётчиков коннектора.
+///
+/// Поля: `name`, `total_lines`, `total_connections`,
+/// `active_connections`, `last_error`.
+unsafe fn handle_stats(connector: &TcpConnector) -> *mut c_void {
+    let stats = &connector.handle.stats;
+    let last_error = stats
+        .last_error
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+
+    make_table_ptr(json!({
+        "name": connector.handle.name,
+        "running": true,
+        "total_lines": stats.total_lines.load(std::sync::atomic::Ordering::SeqCst),
+        "total_connections": stats.total_connections.load(std::sync::atomic::Ordering::SeqCst),
+        "active_connections": stats.active_connections.load(std::sync::atomic::Ordering::SeqCst),
+        "last_error": last_error,
+    }))
+}
+
+// =============================================================================
+// C-ABI: plugin_exports
+// =============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn plugin_exports() -> *const PluginExports {
+    static METHODS_CONNECTOR: [MethodEntry; 1] = [MethodEntry {
+        name: b"stats\0".as_ptr() as *const c_char,
+        returns_object: true,
+        persistent_arg_index: -1,
+    }];
+
+    static OBJECT_TYPES: [ObjectType; 2] = [
+        ObjectType {
+            type_id: TYPE_CONNECTOR,
+            methods: METHODS_CONNECTOR.as_ptr(),
+            method_count: METHODS_CONNECTOR.len(),
+        },
+        ObjectType {
+            type_id: TYPE_TABLE,
+            methods: std::ptr::null(),
+            method_count: 0,
+        },
+    ];
+
+    static EXPORTS: PluginExports = PluginExports {
+        plugin_name: b"TcpPlugin\0".as_ptr() as *const c_char,
+        create_object,
+        call_method,
+        destroy_object,
+        get_object_type,
+        object_types: OBJECT_TYPES.as_ptr(),
+        object_type_count: OBJECT_TYPES.len(),
+    };
+
+    &EXPORTS
+}
+
+// =============================================================================
+// ПЛАГИН
+// =============================================================================
+
+pub struct TcpPlugin;
+
+impl Plugin for TcpPlugin {
+    fn name(&self) -> &str {
+        PLUGIN_NAME
+    }
+
+    fn version(&self) -> &str {
+        PLUGIN_VERSION
+    }
+
+    fn register_connectors(&self, store: &ConnectorStore) -> Result<(), PluginError> {
+        info!("Registering TCP listener connector template");
+
+        let template = ConnectorTemplate::new("TCP Listener", Direction::Source)
+            .plugin(PLUGIN_NAME.to_string())
+            .description("Listens on a TCP port and executes a Lua script for each received line")
+            .param(
+                "bind_addr".to_string(),
+                ParamMeta::new(DataType::String)
+                    .required(true)
+                    .description("Address to bind, e.g. '0.0.0.0:9100'")
+                    .order(1),
+            )
+            .param(
+                "lua_script".to_string(),
+                ParamMeta::new(DataType::String)
+                    .required(true)
+                    .description("Lua script to execute for each received line")
+                    .order(2),
+            )
+            .param(
+                "idle_timeout_ms".to_string(),
+                ParamMeta::new(DataType::Integer)
+                    .description("Idle connection timeout, ms (0 = disabled)")
+                    .default(serde_yaml::Value::Number(300_000.into()))
+                    .min(0.0)
+                    .order(3),
+            )
+            .param(
+                "max_line_len".to_string(),
+                ParamMeta::new(DataType::Integer)
+                    .description("Maximum bytes per line")
+                    .default(serde_yaml::Value::Number(1_048_576u64.into()))
+                    .min(1.0)
+                    .order(4),
+            )
+            .param(
+                "on_script_error".to_string(),
+                ParamMeta::new(DataType::String)
+                    .description("'skip' — log and continue; 'stop' — close connection")
+                    .default(serde_yaml::Value::String("skip".into()))
+                    .order(5),
+            );
+
+        // API ConnectorStore может отличаться в вашей версии cuttlefish.
+        // Замените на соответствующий метод (register / add_template / insert).
+        store.register(CONNECTOR_TYPE_NAME, template)?;
+        Ok(())
+    }
+
+    fn create_executor(
+        &self,
+        instance: &cuttlefish::connectors::ConnectorInstance,
+        sender: PluginSender,
+        runtime: Handle,
+    ) -> Result<Box<dyn Executor>, PluginError> {
+        let config = TcpConfig::from_params(&instance.params)?;
+        Ok(Box::new(TcpExecutor::new(
+            instance.name.clone(),
+            config,
+            sender,
+            runtime,
+        )))
+    }
+
+    fn init(&self) -> Result<(), PluginError> {
+        info!("TcpPlugin initialized");
+        Ok(())
+    }
+
+    fn cleanup(&self) -> Result<(), PluginError> {
+        executor::clear_handles();
+        info!("TcpPlugin cleaned up");
+        Ok(())
+    }
+}
