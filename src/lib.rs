@@ -388,6 +388,9 @@ impl Plugin for TcpPlugin {
         api_sender: PluginSender,
         runtime_handle: Handle,
     ) -> Result<Option<Box<dyn Executor>>, PluginError> {
+
+         println!("[TcpPlugin] create_executor ENTERED for '{}'", connector_name);
+
         let config = TcpConfig::from_params(params)?;
         let executor = TcpExecutor::new(
             connector_name.to_string(),
