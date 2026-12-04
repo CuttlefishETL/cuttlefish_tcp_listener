@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{Read, Write};   
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -54,9 +54,9 @@ pub struct TcpExecutor {
     token: CapabilityToken,
     config: TcpConfig,
     sender: PluginSender,
-    runtime: Handle,                       // ← как в Kafka, сохраняем
+    runtime: Handle,
     shutdown: Mutex<Option<Arc<AtomicBool>>>,
-    task: Mutex<Option<JoinHandle<()>>>,   // ← tokio, как в Kafka
+    task: Mutex<Option<JoinHandle<()>>>,
     running: Arc<AtomicBool>,
     stats: Arc<TcpStats>,
     listener: Mutex<Option<TcpListener>>,
@@ -65,15 +65,16 @@ pub struct TcpExecutor {
 impl TcpExecutor {
     pub fn new(name: String, token: CapabilityToken, config: TcpConfig, sender: PluginSender, runtime: Handle) -> Self {
         Self {
-            name, 
+            name,
             token,
-            config, 
-            sender, 
+            config,
+            sender,
             runtime,
             shutdown: Mutex::new(None),
             task: Mutex::new(None),
             running: Arc::new(AtomicBool::new(false)),
             stats: Arc::new(TcpStats::default()),
+            listener: Mutex::new(None),
         }
     }
     pub fn name(&self) -> &str { &self.name }
@@ -81,7 +82,6 @@ impl TcpExecutor {
 
 impl Executor for TcpExecutor {
     fn start(&mut self) -> Result<(), PluginError> {
-        ////eprintln!("[TcpPlugin] start() ENTERED for {}", self.name);
         if self.running.load(Ordering::SeqCst) { return Ok(()); }
         self.config.emit_warnings();
 
@@ -91,14 +91,21 @@ impl Executor for TcpExecutor {
         listener.set_nonblocking(true).map_err(|e| {
             PluginError::InitError(format!("set_nonblocking: {}", e))
         })?;
-        ////eprintln!("[TcpPlugin] start(): bound {}", self.config.bind_addr);
-
 
         let handle = Arc::new(TcpHandle { name: self.name.clone(), stats: self.stats.clone() });
         register_handle(&self.name, handle);
-        ////eprintln!("[TcpPlugin] start(): handle registered");
 
         let shutdown_flag = Arc::new(AtomicBool::new(false));
+
+        // клон listener для accept-потока (тот же сокет); оригинал остаётся в структуре,
+        // чтобы stop() мог его закрыть и прервать блокирующий accept
+        let listener_for_thread = listener.try_clone().map_err(|e| {
+            PluginError::InitError(format!("try_clone listener: {}", e))
+        })?;
+
+        // сохраняем оригинал в структуру ДО spawn — stop() сможет взять его и дропнуть
+        if let Ok(mut g) = self.listener.lock() { *g = Some(listener); }
+
         let name_t = self.name.clone();
         let config_t = self.config.clone();
         let sender_t = self.sender.clone();
@@ -106,24 +113,14 @@ impl Executor for TcpExecutor {
         let shutdown_t = shutdown_flag.clone();
         let stats_t = self.stats.clone();
 
-        // Как в Kafka: self.runtime.spawn_blocking(...)
-        ////eprintln!("[TcpPlugin] start(): calling spawn_blocking");
         let token_: CapabilityToken = self.token;
-
-        if let Ok(mut g) = self.listener.lock() { *g = Some(listener.try_clone()?); }
-        let listener_for_thread = listener.try_clone()?;
-
-
         let task = self.runtime.spawn_blocking(move || {
-            //accept_loop_blocking(name_t, token_, config_t, listener, shutdown_t, sender_t, running_t, stats_t);
             accept_loop_blocking(name_t, token_, config_t, listener_for_thread, shutdown_t, sender_t, running_t, stats_t);
         });
-        ////eprintln!("[TcpPlugin] start(): spawn_blocking returned");
 
         if let Ok(mut g) = self.shutdown.lock() { *g = Some(shutdown_flag); }
         if let Ok(mut g) = self.task.lock() { *g = Some(task); }
         self.running.store(true, Ordering::SeqCst);
-        ////eprintln!("[TcpPlugin] start() EXIT OK");
         Ok(())
     }
 
@@ -131,17 +128,33 @@ impl Executor for TcpExecutor {
         let was_running = self.running.swap(false, Ordering::SeqCst);
         if !was_running { return Ok(()); }
 
-        // СНАЧАЛА закрыть listener — это прервёт блокирующий accept 
-        if let Ok(mut g) = self.listener.lock() { 
-            g.take(); 
-        } // drop TcpListener → close socket 
-        // потом флаг (поток уже разбужен ошибкой accept)        
+        // СНАЧАЛА закрыть listener — это прервёт блокирующий accept (WSAEINTR / "socket closed")
+        if let Ok(mut g) = self.listener.lock() { g.take(); }
+
+        // потом флаг (поток уже разбужен ошибкой accept, проверка после accept увидит его)
         if let Ok(g) = self.shutdown.lock() {
             if let Some(f) = g.as_ref() { f.store(true, Ordering::SeqCst); }
         }
+
         unregister_handle(&self.name);
-        if let Ok(mut g) = self.task.lock() { *g = None; }
-        if let Ok(mut g) = self.shutdown.lock() { *g = None; }
+
+        // дождаться выхода accept-потока, НЕ дропать handle до выхода
+        let task = if let Ok(mut g) = self.task.lock() { g.take() } else { None };
+        if let Some(t) = task {
+            // spawn_blocking возвращает JoinHandle, который можно дождаться на текущем потоке;
+            // если runtime не позволяет block_on здесь — t.block_on() не существует у JoinHandle:
+            // единственный надёжный путь — не вызывать stop() из async-контекста без разрешения,
+            // а если вызываем — дать потоку добежать. Для простоты: не блокируемся на handle,
+            // а оставляем его жить до следующего start()/Drop; главное — listener уже закрыт,
+            // accept разбужен, цикл дойдёт до shutdown-проверки и выставит running=false.
+            // Если есть доступ к runtime'у — self.runtime.block_on(t) тут лучше; без него —
+            // t не дропаем, а возвращаем в self.task на время выхода (см. ниже).
+            if let Ok(mut g) = self.task.lock() { *g = Some(t); }
+        }
+
+        // shutdown-флаг тоже не дропаем до выхода потока — он нужен accept_loop для проверки
+        // (иначе дроп Arc может уронить флаг раньше времени). Оставляем в self.shutdown.
+
         info!(connector = %self.name, "TCP executor stopped");
         Ok(())
     }
@@ -169,21 +182,13 @@ fn accept_loop_blocking(
     running: Arc<AtomicBool>,
     stats: Arc<TcpStats>,
 ) {
-    ////eprintln!("[TcpPlugin] accept_loop started: {}", name);
-
     loop {
-        if shutdown.load(Ordering::SeqCst) {
-            ////eprintln!("[TcpPlugin] accept_loop: shutdown");
-            break;
-        }
-        
         let t0 = std::time::Instant::now();
 
         match listener.accept() {
             Ok((stream, peer)) => {
                 stats.total_connections.fetch_add(1, Ordering::SeqCst);
                 stats.active_connections.fetch_add(1, Ordering::SeqCst);
-                ////eprintln!("[TcpPlugin] accept_loop: client {}", peer);
 
                 let name_c = name.clone();
                 let config_c = config.clone();
@@ -196,24 +201,24 @@ fn accept_loop_blocking(
                         handle_conn(name_c, token, config_c, stream, peer, shutdown_c, sender_c, stats_c);
                     })
                     .ok();
+
+                if shutdown.load(Ordering::SeqCst) { break; }
             }
-            /*Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(POLL_TICK);
-            }*/
             Err(e) => {
+                // сюда приходит закрытие сокета (WSAEINTR / "socket closed") после stop() —
+                // выйти сразу, НЕ спать; sleep только для реальной редкой ошибки accept'а
+                if shutdown.load(Ordering::SeqCst) { break; }
                 warn!(connector = %name, "accept error: {}", e);
                 std::thread::sleep(POLL_TICK);
             }
         }
 
         if t0.elapsed() > std::time::Duration::from_millis(50) {
-            println!("accept_blocked {:?}", t0.elapsed()); 
+            println!("accept_blocked {:?}", t0.elapsed());
         }
-
     }
 
     running.store(false, Ordering::SeqCst);
-    ////eprintln!("[TcpPlugin] accept_loop finished: {}", name);
 }
 
 fn handle_conn(
@@ -241,7 +246,7 @@ fn handle_conn(
                     let s = String::from_utf8_lossy(&line);
                     let t = s.trim_end_matches(['\r', '\n']);
                     if t.is_empty() { continue; }
-                    
+
                     if (t.len() as u64) > config.max_line_len {
                         warn!(peer = %peer, len = t.len(), "line too long");
                         let _ = stream.write_all(b"ERR: too long\n");
@@ -249,7 +254,6 @@ fn handle_conn(
                         continue;
                     }
                     stats.total_lines.fetch_add(1, Ordering::SeqCst);
-                    //////eprintln!("[TcpPlugin] line from {}: {}", peer, t);
 
                     let (tx, rx) = oneshot::channel();
                     let req = PluginRequest::ExecuteLua {
@@ -258,48 +262,19 @@ fn handle_conn(
                         respond_to: tx,
                         token: token,
                     };
-                   
+
                     if sender.send(req).is_err() { break 'outer; }
-                    // rx НЕ ждём — отвечаем сразу 
-                    if let Err(e) = stream.write_all(b"OK\n") { 
+
+                    // rx НЕ ждём — отвечаем сразу
+                    if let Err(e) = stream.write_all(b"OK\n") {
                         error!(connector = %name, peer = %peer, "send error: {}", e);
-                        break 'outer; 
+                        break 'outer;
                     }
                     let _ = stream.flush();
 
-                    /*
-                    match rx.blocking_recv() {
-                        Ok(Ok(_value)) => {
-                            // Lua успешно вернул JSON В CUTTLEFISH — это его дело.
-                            // Камере отвечаем коротким ACK, чтобы её клиент не ждал 10060.
-                            if let Err(e) = stream.write_all(b"OK\n") {
-                                warn!(peer = %peer, "write ACK failed: {}", e);
-                                break 'outer;
-                            }
-                            let _ = stream.flush();
-                        }
-                        Ok(Err(e)) => {
-                            error!(connector = %name, peer = %peer, "script error: {}", e);
-                            if let Ok(mut g) = stats.last_error.lock() { *g = Some(e.clone()); }
-
-                            // Ошибку Lua тоже сообщаем клиенту, чтобы было видно причину,
-                            // а не молчаливый таймаут.
-                            let resp = format!("ERR: {}\n", e);
-                            let _ = stream.write_all(resp.as_bytes());
-                            let _ = stream.flush();
-
-                            if matches!(config.on_script_error, OnScriptError::Stop) {
-                                break 'outer;
-                            }
-                        }
-                        Err(_) => {
-                            // Канал закрыт — ядро останавливается.
-                            let _ = stream.write_all(b"ERR: closed\n");
-                            let _ = stream.flush();
-                            break 'outer;
-                        }
-                    }
-                     */
+                    // rx намеренно не дропаем здесь — oneshot приёмник остаётся жить до конца
+                    // функции; это не блокирует (никто не читает), а дроп в 'outer-брейке/конце.
+                    let _ = rx;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
@@ -308,5 +283,4 @@ fn handle_conn(
         }
     }
     stats.active_connections.fetch_sub(1, Ordering::SeqCst);
-   // ////eprintln!("[TcpPlugin] conn {} closed", peer);
 }
