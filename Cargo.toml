@@ -3,6 +3,10 @@ name = "tcp_listener_plugin_1"
 version = "0.1.0"
 edition = "2024"
 
+[package.metadata]
+core_version = "1.2.4"
+plugin_api_version = "1.1"
+
 [dependencies]
 cuttlefish = { path = "../xml_docs_converter_test2" }
 

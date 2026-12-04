@@ -26,11 +26,13 @@ use std::ffi::{c_char, c_void, CStr};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, RwLock, RwLockWriteGuard};
 
+use cuttlefish::commons::PluginVersions;
 use cuttlefish::connectors::templates::Direction;
 use cuttlefish::connectors::{ConnectorStore, ConnectorTemplate, DataType, ParamMeta};
 use cuttlefish::plugin_system::c_interface::{
     MethodEntry, ObjectType, PluginExports, ValueType, TYPE_TABLE,
 };
+use cuttlefish::plugin_system::capability::CapabilityToken;
 use cuttlefish::plugin_system::{Executor, Plugin, PluginError, PluginSender};
 use serde_json::json;
 use tokio::runtime::Handle;
@@ -326,8 +328,12 @@ impl Plugin for TcpPlugin {
         PLUGIN_NAME
     }
 
-    fn version(&self) -> &str {
-        PLUGIN_VERSION
+    fn version(&self) -> PluginVersions {
+        let version = env!("CARGO_PKG_VERSION");             // есть всегда
+        let core_version = env!("CARGO_CORE_VERSION");       // теперь есть
+        let plugin_api_version = env!("CARGO_PLUGIN_API_VERSION"); // теперь есть
+        let build: u32 = env!("BUILD_NUMBER").parse().unwrap_or(0);
+        PluginVersions::new(version, plugin_api_version, core_version, build)
     }
 
     fn register_connectors(&self, store: &ConnectorStore) -> Result<(), PluginError> {
@@ -372,6 +378,17 @@ impl Plugin for TcpPlugin {
                     .description("'skip' — log and continue; 'stop' — close connection")
                     .default(serde_yaml::Value::String("skip".into()))
                     .order(5),
+            )
+             .param(
+            "mode".to_string(),
+            ParamMeta::new(DataType::Choice)
+                .choices(vec![
+                    serde_yaml::Value::String("sandboxed".to_string()),
+                    serde_yaml::Value::String("admin".to_string()),
+                ])
+                .default(serde_yaml::Value::String("sandboxed".to_string()))
+                .description("Режим выполнения Lua: sandboxed (ограниченный) или admin (полный доступ)")
+                .order(4),
             );
 
         let mut registry = lock_ignore_poison_rw(&store.registry);
@@ -386,6 +403,7 @@ impl Plugin for TcpPlugin {
         connector_name: &str,
         params: &serde_yaml::Value,
         api_sender: PluginSender,
+        token: CapabilityToken,
         runtime_handle: Handle,
     ) -> Result<Option<Box<dyn Executor>>, PluginError> {
 
@@ -394,6 +412,7 @@ impl Plugin for TcpPlugin {
         let config = TcpConfig::from_params(params)?;
         let executor = TcpExecutor::new(
             connector_name.to_string(),
+            token,
             config,
             api_sender,
             runtime_handle,
@@ -410,6 +429,14 @@ impl Plugin for TcpPlugin {
     fn cleanup(&mut self) -> Result<(), PluginError> {
         executor::clear_handles();
         info!(init_count = self.init_count, "TcpPlugin cleaned up");
+        Ok(())
+    }
+    
+    fn validate_versions(&self, _versions:cuttlefish::commons::Versions) -> bool {
+        true
+    }
+    
+    fn validate_connector_instance(&self, _instance: &cuttlefish::connectors::ConnectorInstance) -> Result<(), Vec<cuttlefish::connectors::ValidationError>> {
         Ok(())
     }
 

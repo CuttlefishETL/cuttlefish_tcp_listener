@@ -131,6 +131,8 @@ pub struct TcpConfig {
 
     /// Поведение при ошибке Lua.
     pub on_script_error: OnScriptError,
+
+    pub mode: String,
 }
 
 impl TcpConfig {
@@ -160,6 +162,12 @@ impl TcpConfig {
             Some(s) => OnScriptError::from_str(&s)?,
             None => OnScriptError::Skip,
         };
+    
+        let mode = params
+            .get("mode")
+            .and_then(|v: &serde_yaml::Value| v.as_str())
+            .unwrap_or("sandboxed")
+            .to_string();
 
         Ok(TcpConfig {
             bind_addr,
@@ -167,6 +175,7 @@ impl TcpConfig {
             idle_timeout_ms,
             max_line_len,
             on_script_error,
+            mode,
         })
     }
 
