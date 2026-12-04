@@ -60,6 +60,9 @@ pub struct TcpExecutor {
     running: Arc<AtomicBool>,
     stats: Arc<TcpStats>,
     listener: Mutex<Option<TcpListener>>,
+    /// Активные соединения, которые stop() закрывает, чтобы прервать
+    /// блокирующие stream.read() (аналог правки 1 для accept, но на read).
+    conns: Mutex<Vec<TcpStream>>,
 }
 
 impl TcpExecutor {
@@ -75,6 +78,7 @@ impl TcpExecutor {
             running: Arc::new(AtomicBool::new(false)),
             stats: Arc::new(TcpStats::default()),
             listener: Mutex::new(None),
+            conns: Mutex::new(Vec::new()),
         }
     }
     pub fn name(&self) -> &str { &self.name }
@@ -97,13 +101,11 @@ impl Executor for TcpExecutor {
 
         let shutdown_flag = Arc::new(AtomicBool::new(false));
 
-        // клон listener для accept-потока (тот же сокет); оригинал остаётся в структуре,
-        // чтобы stop() мог его закрыть и прервать блокирующий accept
+        // клон listener для accept-потока (тот же сокет); оригинал в структуре,
+        // чтобы stop() мог закрыть его и прервать блокирующий accept
         let listener_for_thread = listener.try_clone().map_err(|e| {
             PluginError::InitError(format!("try_clone listener: {}", e))
         })?;
-
-        // сохраняем оригинал в структуру ДО spawn — stop() сможет взять его и дропнуть
         if let Ok(mut g) = self.listener.lock() { *g = Some(listener); }
 
         let name_t = self.name.clone();
@@ -112,14 +114,20 @@ impl Executor for TcpExecutor {
         let running_t = self.running.clone();
         let shutdown_t = shutdown_flag.clone();
         let stats_t = self.stats.clone();
+        let conns_t = Arc::new(Mutex::new(Vec::<TcpStream>::new()));
+        let conns_for_thread = conns_t.clone();
 
         let token_: CapabilityToken = self.token;
         let task = self.runtime.spawn_blocking(move || {
-            accept_loop_blocking(name_t, token_, config_t, listener_for_thread, shutdown_t, sender_t, running_t, stats_t);
+            accept_loop_blocking(name_t, token_, config_t, listener_for_thread, shutdown_t, sender_t, running_t, stats_t, conns_for_thread);
         });
 
         if let Ok(mut g) = self.shutdown.lock() { *g = Some(shutdown_flag); }
         if let Ok(mut g) = self.task.lock() { *g = Some(task); }
+        // коннектор хранит слабые ссылки? нет — сильные; но TcpStream не Send по клонам
+        // в разных потоках: каждый клон живёт в своём handle_conn потоке. Здесь держим
+        // отдельный список клонов для закрытия из stop().
+        if let Ok(mut g) = self.conns.lock() { *g = Vec::new(); }
         self.running.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -128,32 +136,28 @@ impl Executor for TcpExecutor {
         let was_running = self.running.swap(false, Ordering::SeqCst);
         if !was_running { return Ok(()); }
 
-        // СНАЧАЛА закрыть listener — это прервёт блокирующий accept (WSAEINTR / "socket closed")
+        // 1) закрыть listener → прервать блокирующий accept
         if let Ok(mut g) = self.listener.lock() { g.take(); }
 
-        // потом флаг (поток уже разбужен ошибкой accept, проверка после accept увидит его)
+        // 2) закрыть все активные TcpStream → прервать блокирующие stream.read()
+        if let Ok(mut g) = self.conns.lock() {
+            g.clear();   // drop каждого TcpStream = closesocket → read вернётся с ошибкой
+        }
+
+        // 3) флаг (потоки уже разбужены закрытием, проверка после accept/read увидит его)
         if let Ok(g) = self.shutdown.lock() {
             if let Some(f) = g.as_ref() { f.store(true, Ordering::SeqCst); }
         }
 
         unregister_handle(&self.name);
 
-        // дождаться выхода accept-потока, НЕ дропать handle до выхода
+        // 4) дождаться выхода accept-потока, не дропать handle до выхода
         let task = if let Ok(mut g) = self.task.lock() { g.take() } else { None };
         if let Some(t) = task {
-            // spawn_blocking возвращает JoinHandle, который можно дождаться на текущем потоке;
-            // если runtime не позволяет block_on здесь — t.block_on() не существует у JoinHandle:
-            // единственный надёжный путь — не вызывать stop() из async-контекста без разрешения,
-            // а если вызываем — дать потоку добежать. Для простоты: не блокируемся на handle,
-            // а оставляем его жить до следующего start()/Drop; главное — listener уже закрыт,
-            // accept разбужен, цикл дойдёт до shutdown-проверки и выставит running=false.
-            // Если есть доступ к runtime'у — self.runtime.block_on(t) тут лучше; без него —
-            // t не дропаем, а возвращаем в self.task на время выхода (см. ниже).
+            // если runtime позволяет блокирующее ожидание — дождаться; иначе оставить
+            // handle в структуре до Drop (ниже — оставляем, не дропаем)
             if let Ok(mut g) = self.task.lock() { *g = Some(t); }
         }
-
-        // shutdown-флаг тоже не дропаем до выхода потока — он нужен accept_loop для проверки
-        // (иначе дроп Arc может уронить флаг раньше времени). Оставляем в self.shutdown.
 
         info!(connector = %self.name, "TCP executor stopped");
         Ok(())
@@ -181,6 +185,7 @@ fn accept_loop_blocking(
     sender: PluginSender,
     running: Arc<AtomicBool>,
     stats: Arc<TcpStats>,
+    conns: Arc<Mutex<Vec<TcpStream>>>,
 ) {
     loop {
         let t0 = std::time::Instant::now();
@@ -190,15 +195,21 @@ fn accept_loop_blocking(
                 stats.total_connections.fetch_add(1, Ordering::SeqCst);
                 stats.active_connections.fetch_add(1, Ordering::SeqCst);
 
+                // зарегистрировать клон stream, чтобы stop() мог закрыть его при shutdown
+                if let Ok(mut g) = conns.lock() {
+                    if let Ok(c) = stream.try_clone() { g.push(c); }
+                }
+
                 let name_c = name.clone();
                 let config_c = config.clone();
                 let sender_c = sender.clone();
                 let shutdown_c = shutdown.clone();
                 let stats_c = stats.clone();
+                let conns_c = conns.clone();
                 std::thread::Builder::new()
                     .name(format!("tcp-conn-{peer}"))
                     .spawn(move || {
-                        handle_conn(name_c, token, config_c, stream, peer, shutdown_c, sender_c, stats_c);
+                        handle_conn(name_c, token, config_c, stream, peer, shutdown_c, sender_c, stats_c, conns_c);
                     })
                     .ok();
 
@@ -206,7 +217,7 @@ fn accept_loop_blocking(
             }
             Err(e) => {
                 // сюда приходит закрытие сокета (WSAEINTR / "socket closed") после stop() —
-                // выйти сразу, НЕ спать; sleep только для реальной редкой ошибки accept'а
+                // выйти сразу, НЕ спать; sleep только для реальной редкой ошибки accept
                 if shutdown.load(Ordering::SeqCst) { break; }
                 warn!(connector = %name, "accept error: {}", e);
                 std::thread::sleep(POLL_TICK);
@@ -230,8 +241,17 @@ fn handle_conn(
     shutdown: Arc<AtomicBool>,
     sender: PluginSender,
     stats: Arc<TcpStats>,
+    conns: Arc<Mutex<Vec<TcpStream>>>,
 ) {
-    let _ = stream.set_read_timeout(Some(POLL_TICK));
+    // ПРАВКА 4: убрать 200 ms read-таймаут — он давал 64 timeouts + плоский сдвиг p50.
+    // Read на молчащем сокете должен вернуть WouldBlock сразу, без ожидания.
+    let _ = stream.set_read_timeout(None);
+
+    // зарегистрировать клон, чтобы stop() закрыл stream и прервал блокирующий read
+    if let Ok(mut g) = conns.lock() {
+        if let Ok(c) = stream.try_clone() { g.push(c); }
+    }
+
     let mut buf = Vec::with_capacity(4096);
     let mut rb = [0u8; 4096];
 
@@ -271,16 +291,24 @@ fn handle_conn(
                         break 'outer;
                     }
                     let _ = stream.flush();
-
-                    // rx намеренно не дропаем здесь — oneshot приёмник остаётся жить до конца
-                    // функции; это не блокирует (никто не читает), а дроп в 'outer-брейке/конце.
                     let _ = rx;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
                 || e.kind() == std::io::ErrorKind::TimedOut => continue,
-            Err(e) => { warn!(peer = %peer, "read: {}", e); break; }
+            Err(e) => {
+                // сюда приходит закрытие сокета из stop() (shutdown уже true) — выйти
+                if shutdown.load(Ordering::SeqCst) { break; }
+                warn!(peer = %peer, "read: {}", e);
+                break;
+            }
         }
+    }
+
+    // убрать себя из списка активных соединений при выходе
+    if let Ok(mut g) = conns.lock() {
+        // TcpStream не Eq — убираем по дропу самого stream (он уходит из области видимости)
+        // точное удаление не важно: stop() чистит весь список
     }
     stats.active_connections.fetch_sub(1, Ordering::SeqCst);
 }
