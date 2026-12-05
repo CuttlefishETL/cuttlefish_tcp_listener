@@ -10,7 +10,7 @@ use cuttlefish::plugin_system::capability::CapabilityToken;
 use cuttlefish::plugin_system::{Executor, PluginError, PluginRequest, PluginSender};
 use serde_json::json;
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
@@ -31,6 +31,9 @@ pub struct TcpStats {
     pub slow_accept_ns: AtomicU64,
     pub send_blocked: AtomicU64,
     pub send_blocked_ns: AtomicU64,
+    // Сколько раз блокировались на ожидании ответа Lua и суммарное время.
+    pub lua_wait_blocked: AtomicU64,
+    pub lua_wait_ns: AtomicU64,
 }
 
 impl TcpStats {
@@ -75,21 +78,6 @@ pub fn clear_handles() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Error handler plumbing
-// ─────────────────────────────────────────────────────────────────────
-type LuaResponse = Result<serde_json::Value, String>;
-
-struct ErrorJob {
-    peer: String,
-    conn_stop: Arc<AtomicBool>,
-    conns: Arc<Mutex<HashMap<u64, TcpStream>>>,
-    conn_id: u64,
-    rx: oneshot::Receiver<LuaResponse>,
-}
-
-const ERROR_QUEUE_CAPACITY: usize = 1024;
-
-// ─────────────────────────────────────────────────────────────────────
 // Executor
 // ─────────────────────────────────────────────────────────────────────
 pub struct TcpExecutor {
@@ -100,11 +88,10 @@ pub struct TcpExecutor {
     runtime: Handle,
     shutdown: Mutex<Option<Arc<AtomicBool>>>,
     task: Mutex<Option<JoinHandle<()>>>,
-    error_task: Mutex<Option<JoinHandle<()>>>,
     running: Arc<AtomicBool>,
     stats: Arc<TcpStats>,
     listener: Mutex<Option<TcpListener>>,
-    /// Активные соединения, разделяемые между accept-loop / stop / error-handler.
+    /// Активные соединения, разделяемые между accept-loop / stop.
     /// Ключ — монотонный conn_id. Клон сокета нужен только для `shutdown()`.
     conns: Arc<Mutex<HashMap<u64, TcpStream>>>,
     next_conn_id: Arc<AtomicU64>,
@@ -126,7 +113,6 @@ impl TcpExecutor {
             runtime,
             shutdown: Mutex::new(None),
             task: Mutex::new(None),
-            error_task: Mutex::new(None),
             running: Arc::new(AtomicBool::new(false)),
             stats: Arc::new(TcpStats::default()),
             listener: Mutex::new(None),
@@ -178,15 +164,6 @@ impl Executor for TcpExecutor {
         let conns_t = self.conns.clone();
         let next_id_t = self.next_conn_id.clone();
 
-        // Фоновый обработчик ошибок Lua — единый канал, не спавним таск на запрос.
-        let (err_tx, err_rx) = mpsc::channel::<ErrorJob>(ERROR_QUEUE_CAPACITY);
-        let err_config = Arc::new(self.config.clone());
-        let err_stats = self.stats.clone();
-
-        let error_task = self.runtime.spawn(async move {
-            error_handler(err_rx, err_config, err_stats).await;
-        });
-
         let token_: CapabilityToken = self.token;
         let task = self.runtime.spawn_blocking(move || {
             accept_loop_blocking(
@@ -200,7 +177,6 @@ impl Executor for TcpExecutor {
                 stats_t,
                 conns_t,
                 next_id_t,
-                err_tx,
             );
         });
 
@@ -209,9 +185,6 @@ impl Executor for TcpExecutor {
         }
         if let Ok(mut g) = self.task.lock() {
             *g = Some(task);
-        }
-        if let Ok(mut g) = self.error_task.lock() {
-            *g = Some(error_task);
         }
         self.running.store(true, Ordering::SeqCst);
         Ok(())
@@ -223,13 +196,12 @@ impl Executor for TcpExecutor {
             return Ok(());
         }
 
-        // 1) Listener — drop, чтобы accept() увидел ошибку (nonblocking) и вышел.
+        // 1) Listener — drop, чтобы accept() (nonblocking) увидел ошибку и вышел.
         if let Ok(mut g) = self.listener.lock() {
             g.take();
         }
 
         // 2) Все активные соединения — shutdown(), чтобы прервать блокирующий read().
-        //    conns — тот же Arc, что использует accept-loop (баг "conns_t vs self.conns").
         if let Ok(mut g) = self.conns.lock() {
             let old: HashMap<u64, TcpStream> = std::mem::take(&mut *g);
             drop(g);
@@ -247,13 +219,8 @@ impl Executor for TcpExecutor {
 
         unregister_handle(&self.name);
 
-        // 4) Detach JoinHandles — задачи завершатся сами, поскольку:
-        //    accept-loop выйдет после drop(listener) + флаг,
-        //    error-handler — когда закроются все err_tx (при выходе handle_conn).
+        // 4) Detach JoinHandle — задача завершится сама после drop(listener) + флаг.
         if let Ok(mut g) = self.task.lock() {
-            g.take();
-        }
-        if let Ok(mut g) = self.error_task.lock() {
             g.take();
         }
         if let Ok(mut g) = self.shutdown.lock() {
@@ -282,45 +249,12 @@ impl Drop for TcpExecutor {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Фоновый обработчик результатов ExecuteLua
-// ─────────────────────────────────────────────────────────────────────
-async fn error_handler(
-    mut err_rx: mpsc::Receiver<ErrorJob>,
-    config: Arc<TcpConfig>,
-    stats: Arc<TcpStats>,
-) {
-    while let Some(job) = err_rx.recv().await {
-        match job.rx.await {
-            Ok(Ok(_value)) => {
-                // Успех — fire-and-forget, ничего не делаем.
-            }
-            Ok(Err(e)) => {
-                error!(peer = %job.peer, "Lua script error: {}", e);
-                stats.lua_errors.fetch_add(1, Ordering::SeqCst);
-                stats.set_last_error(e);
-
-                if matches!(config.on_script_error, OnScriptError::Stop) {
-                    job.conn_stop.store(true, Ordering::SeqCst);
-                    // Закрываем сокет, чтобы разбудить блокирующий read() в handle_conn.
-                    if let Ok(mut g) = job.conns.lock() {
-                        if let Some(s) = g.remove(&job.conn_id) {
-                            let _ = s.shutdown(Shutdown::Both);
-                        }
-                    }
-                }
-            }
-            Err(_) => {
-                // respond_to отменён — ядро завершается.
-            }
-        }
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────
-// Accept loop (блокирующий)
+// Accept loop (блокирующий, в spawn_blocking)
 // ─────────────────────────────────────────────────────────────────────
 const POLL_TICK: Duration = Duration::from_millis(200);
 const SLOW_ACCEPT_THRESHOLD: Duration = Duration::from_millis(20);
+const SLOW_SEND_THRESHOLD: Duration = Duration::from_millis(1);
+const SLOW_LUA_WAIT_THRESHOLD: Duration = Duration::from_millis(10);
 
 #[allow(clippy::too_many_arguments)]
 fn accept_loop_blocking(
@@ -334,7 +268,6 @@ fn accept_loop_blocking(
     stats: Arc<TcpStats>,
     conns: Arc<Mutex<HashMap<u64, TcpStream>>>,
     next_conn_id: Arc<AtomicU64>,
-    err_tx: mpsc::Sender<ErrorJob>,
 ) {
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -382,7 +315,6 @@ fn accept_loop_blocking(
                 let shutdown_c = shutdown.clone();
                 let stats_c = stats.clone();
                 let conns_c = conns.clone();
-                let err_tx_c = err_tx.clone();
 
                 std::thread::Builder::new()
                     .name(format!("tcp-conn-{peer}"))
@@ -398,7 +330,6 @@ fn accept_loop_blocking(
                             stats_c,
                             conns_c,
                             conn_id,
-                            err_tx_c,
                         );
                     })
                     .ok();
@@ -421,7 +352,7 @@ fn accept_loop_blocking(
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Connection handler
+// Connection handler: ЖДЁМ ответ от ядра, прежде чем отвечать клиенту
 // ─────────────────────────────────────────────────────────────────────
 #[allow(clippy::too_many_arguments)]
 fn handle_conn(
@@ -435,22 +366,16 @@ fn handle_conn(
     stats: Arc<TcpStats>,
     conns: Arc<Mutex<HashMap<u64, TcpStream>>>,
     conn_id: u64,
-    err_tx: mpsc::Sender<ErrorJob>,
 ) {
     let _ = stream.set_read_timeout(None);
     let _ = stream.set_nodelay(true);
 
     let peer_str = peer.to_string();
-    let conn_stop = Arc::new(AtomicBool::new(false));
-
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut rb = [0u8; 4096];
 
     'outer: loop {
         if shutdown.load(Ordering::SeqCst) {
-            break;
-        }
-        if conn_stop.load(Ordering::SeqCst) {
             break;
         }
 
@@ -468,14 +393,18 @@ fn handle_conn(
 
                     if (t.len() as u64) > config.max_line_len {
                         warn!(peer = %peer, len = t.len(), "line too long");
-                        let _ = stream.write_all(b"ERR: too long\n");
+                        if let Err(e) = stream.write_all(b"ERR: too long\n") {
+                            error!(connector = %name, peer = %peer, "write err: {}", e);
+                            break 'outer;
+                        }
                         let _ = stream.flush();
                         continue;
                     }
 
                     stats.total_lines.fetch_add(1, Ordering::SeqCst);
 
-                    let (tx, rx) = oneshot::channel::<LuaResponse>();
+                    // 1) Отправляем задание ядру.
+                    let (tx, rx) = oneshot::channel::<Result<serde_json::Value, String>>();
                     let req = PluginRequest::ExecuteLua {
                         script_name: config.lua_script.clone(),
                         args: json!({ "line": t, "peer": &peer_str }),
@@ -487,7 +416,7 @@ fn handle_conn(
                     let send_ok = sender.send(req).is_ok();
                     let send_dt = t_send.elapsed();
 
-                    if send_dt > Duration::from_millis(1) {
+                    if send_dt > SLOW_SEND_THRESHOLD {
                         stats.send_blocked.fetch_add(1, Ordering::Relaxed);
                         stats
                             .send_blocked_ns
@@ -495,25 +424,62 @@ fn handle_conn(
                     }
 
                     if !send_ok {
+                        error!(connector = %name, peer = %peer, "sender channel closed");
                         break 'outer;
                     }
 
-                    // Отдаём rx фоновому обработчику — не блокируем соединение.
-                    // Если очередь переполнена — дропаем rx (fire-and-forget).
-                    let job = ErrorJob {
-                        peer: peer_str.clone(),
-                        conn_stop: conn_stop.clone(),
-                        conns: conns.clone(),
-                        conn_id,
-                        rx,
-                    };
-                    let _ = err_tx.try_send(job);
+                    // 2) ЖДЁМ ответа от ядра (не fire-and-forget!).
+                    let t_wait = std::time::Instant::now();
+                    let wait_result = rx.blocking_recv();
+                    let wait_dt = t_wait.elapsed();
 
-                    if let Err(e) = stream.write_all(b"OK\n") {
-                        error!(connector = %name, peer = %peer, "send error: {}", e);
-                        break 'outer;
+                    if wait_dt > SLOW_LUA_WAIT_THRESHOLD {
+                        stats.lua_wait_blocked.fetch_add(1, Ordering::Relaxed);
+                        stats
+                            .lua_wait_ns
+                            .fetch_add(wait_dt.as_nanos() as u64, Ordering::Relaxed);
                     }
-                    let _ = stream.flush();
+
+                    // 3) Отвечаем клиенту в зависимости от результата Lua.
+                    match wait_result {
+                        Ok(Ok(_value)) => {
+                            // Lua вернул Ok — клиенту OK.
+                            if let Err(e) = stream.write_all(b"OK\n") {
+                                error!(connector = %name, peer = %peer, "write OK: {}", e);
+                                break 'outer;
+                            }
+                            let _ = stream.flush();
+                        }
+                        Ok(Err(script_error)) => {
+                            // Lua вернул Err — клиенту ERR, лог, учёт.
+                            error!(connector = %name, peer = %peer, "Lua error: {}", script_error);
+                            stats.lua_errors.fetch_add(1, Ordering::SeqCst);
+                            stats.set_last_error(script_error.clone());
+
+                            let resp = format!("ERR: {}\n", script_error);
+                            if let Err(e) = stream.write_all(resp.as_bytes()) {
+                                error!(connector = %name, peer = %peer, "write ERR: {}", e);
+                                break 'outer;
+                            }
+                            let _ = stream.flush();
+
+                            if matches!(config.on_script_error, OnScriptError::Stop) {
+                                info!(
+                                    connector = %name,
+                                    peer = %peer,
+                                    "on_script_error=stop: closing connection"
+                                );
+                                break 'outer;
+                            }
+                        }
+                        Err(_) => {
+                            // respond_to отменён — ядро останавливается.
+                            error!(connector = %name, peer = %peer, "Lua response channel closed");
+                            let _ = stream.write_all(b"ERR: closed\n");
+                            let _ = stream.flush();
+                            break 'outer;
+                        }
+                    }
                 }
             }
             Err(e)
@@ -554,15 +520,14 @@ protocol errors: 0
 I/O errors: 0
 timeouts: 0
 total errors: 0
-elapsed: 0.238 s
-throughput: 419741 rps
+elapsed: 3.259 s
+throughput: 30687 rps
 
 LATENCY
-average: 7.090 ms
-p50: 7.863 ms
-p90: 10.261 ms
-p95: 11.069 ms
-p99: 12.791 ms
-p99.9: 14.584 ms
-
+average: 119.022 ms
+p50: 120.636 ms
+p90: 160.455 ms
+p95: 179.083 ms
+p99: 240.512 ms
+p99.9: 278.644 ms
 */
