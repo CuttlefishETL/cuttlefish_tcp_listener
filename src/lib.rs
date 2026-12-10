@@ -204,10 +204,18 @@ unsafe fn call_method_inner(
 ///
 /// Поля: `name`, `total_lines`, `total_connections`,
 /// `active_connections`, `last_error`.
+/// `stats()` — снимок счётчиков коннектора.
+///
+/// Возвращает все счётчики из `TcpStats`, включая диагностику потерь,
+/// задержек и последние причины отключений. Используется Lua-скриптами
+/// для мониторинга и операторами для разбора инцидентов.
 unsafe fn handle_stats(connector: &TcpConnector) -> *mut c_void {
+    use std::sync::atomic::Ordering;
+
     let stats = &connector.handle.stats;
-    let last_error = stats
-        .last_error
+    let last_error = stats.last_error.lock().ok().and_then(|g| g.clone());
+    let last_disconnect = stats
+        .last_disconnect_reason
         .lock()
         .ok()
         .and_then(|g| g.clone());
@@ -215,12 +223,35 @@ unsafe fn handle_stats(connector: &TcpConnector) -> *mut c_void {
     make_table_ptr(json!({
         "name": connector.handle.name,
         "running": true,
-        "total_lines": stats.total_lines.load(std::sync::atomic::Ordering::SeqCst),
-        "total_connections": stats.total_connections.load(std::sync::atomic::Ordering::SeqCst),
-        "active_connections": stats.active_connections.load(std::sync::atomic::Ordering::SeqCst),
-        "last_error": last_error,
+
+        // базовые счётчики
+        "total_lines":        stats.total_lines.load(Ordering::SeqCst),
+        "total_connections":  stats.total_connections.load(Ordering::SeqCst),
+        "active_connections": stats.active_connections.load(Ordering::SeqCst),
+        "lua_errors":         stats.lua_errors.load(Ordering::SeqCst),
+
+        // P0/P1: reject и busy
+        "connections_rejected": stats.connections_rejected.load(Ordering::Relaxed),
+        "kernel_busy":          stats.kernel_busy.load(Ordering::Relaxed),
+
+        // потери / восстановления
+        "lost_lines":        stats.lost_lines.load(Ordering::Relaxed),
+        "lost_lines_bytes":  stats.lost_lines_bytes.load(Ordering::Relaxed),
+        "recovered_on_eof":  stats.recovered_on_eof.load(Ordering::Relaxed),
+        "disconnects_total": stats.disconnects_total.load(Ordering::Relaxed),
+
+        // диагностика задержек
+        "slow_accepts":     stats.slow_accepts.load(Ordering::Relaxed),
+        "slow_accept_ns":   stats.slow_accept_ns.load(Ordering::Relaxed),
+        "lua_wait_blocked": stats.lua_wait_blocked.load(Ordering::Relaxed),
+        "lua_wait_ns":      stats.lua_wait_ns.load(Ordering::Relaxed),
+
+        // P1: состояние ядра
+        "kernel_closed":  stats.kernel_closed.load(Ordering::Relaxed),
+        "kernel_timeout": stats.kernel_timeout.load(Ordering::Relaxed),
     }))
 }
+
 
 // =============================================================================
 // C-ABI: plugin_exports
@@ -389,7 +420,40 @@ impl Plugin for TcpPlugin {
                 .default(serde_yaml::Value::String("sandboxed".to_string()))
                 .description("Режим выполнения Lua: sandboxed (ограниченный) или admin (полный доступ)")
                 .order(4),
-            );
+            )
+            .param(
+                "kernel_response_timeout_ms".to_string(),
+                ParamMeta::new(DataType::Integer)
+                    .description(
+                        "Timeout waiting for kernel response to ExecuteLua, ms \
+                         (0 = wait forever)",
+                    )
+                    .default(serde_yaml::Value::Number(60_000.into()))
+                    .min(0.0)
+                    .order(5),
+            )            
+            .param(
+            "mode".to_string(),
+            ParamMeta::new(DataType::Choice)
+                .choices(vec![
+                    serde_yaml::Value::String("sandboxed".to_string()),
+                    serde_yaml::Value::String("admin".to_string()),
+                ])
+                .default(serde_yaml::Value::String("sandboxed".to_string()))
+                .description("Режим выполнения Lua: sandboxed (ограниченный) или admin (полный доступ)")
+                .order(6),   // ← было 4; сдвигаем, чтобы не пересекаться с max_line_len
+            )
+            .param(
+                "max_connections".to_string(),
+                ParamMeta::new(DataType::Integer)
+                    .description(
+                        "Maximum simultaneous TCP connections \
+                         (each consumes one OS thread)",
+                    )
+                    .default(serde_yaml::Value::Number(256.into()))
+                    .min(1.0)
+                    .order(7),
+            );            
 
         let mut registry = lock_ignore_poison_rw(&store.registry);
         registry.insert("tcp_listener".to_string(), template);

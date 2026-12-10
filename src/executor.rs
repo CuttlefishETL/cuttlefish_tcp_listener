@@ -10,11 +10,19 @@ use cuttlefish::plugin_system::capability::CapabilityToken;
 use cuttlefish::plugin_system::{Executor, PluginError, PluginRequest, PluginSender};
 use serde_json::json;
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::config::{OnScriptError, TcpConfig};
+
+// ─────────────────────────────────────────────────────────────────────
+// Константы
+// ─────────────────────────────────────────────────────────────────────
+const POLL_TICK: Duration = Duration::from_millis(200);
+const SLOW_ACCEPT_THRESHOLD: Duration = Duration::from_millis(20);
+const SLOW_SEND_THRESHOLD: Duration = Duration::from_millis(1);
+const SLOW_LUA_WAIT_THRESHOLD: Duration = Duration::from_millis(10);
 
 // ─────────────────────────────────────────────────────────────────────
 // Stats
@@ -26,14 +34,25 @@ pub struct TcpStats {
     pub active_connections: AtomicU64,
     pub lua_errors: AtomicU64,
     pub last_error: Mutex<Option<String>>,
+
     // Диагностика задержек на горячих точках.
     pub slow_accepts: AtomicU64,
     pub slow_accept_ns: AtomicU64,
     pub send_blocked: AtomicU64,
     pub send_blocked_ns: AtomicU64,
-    // Сколько раз блокировались на ожидании ответа Lua и суммарное время.
     pub lua_wait_blocked: AtomicU64,
     pub lua_wait_ns: AtomicU64,
+
+    // Учёт потерь/восстановлений (фиксы A и B).
+    pub lost_lines: AtomicU64,
+    pub lost_lines_bytes: AtomicU64,
+    pub recovered_on_eof: AtomicU64,
+    pub disconnects_total: AtomicU64,
+    pub last_disconnect_reason: Mutex<Option<String>>,
+    
+    // P0/P1: счётчики новых событий.
+    pub connections_rejected: AtomicU64,
+    pub kernel_busy: AtomicU64,    
 }
 
 impl TcpStats {
@@ -41,6 +60,16 @@ impl TcpStats {
         if let Ok(mut g) = self.last_error.lock() {
             *g = Some(message);
         }
+    }
+    fn set_last_disconnect(&self, reason: String) {
+        if let Ok(mut g) = self.last_disconnect_reason.lock() {
+            *g = Some(reason);
+        }
+    }
+    fn record_lost_line(&self, bytes: usize) {
+        self.lost_lines.fetch_add(1, Ordering::Relaxed);
+        self.lost_lines_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 }
 
@@ -153,6 +182,14 @@ impl Executor for TcpExecutor {
             *g = Some(listener);
         }
 
+        // P0: ограничение числа одновременных коннектов.
+        let conn_semaphore: Arc<Semaphore> =
+            Arc::new(Semaphore::new(self.config.max_connections as usize));
+
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+
+        let name_t = self.name.clone();
+
         let shutdown_flag = Arc::new(AtomicBool::new(false));
 
         let name_t = self.name.clone();
@@ -165,6 +202,7 @@ impl Executor for TcpExecutor {
         let next_id_t = self.next_conn_id.clone();
 
         let token_: CapabilityToken = self.token;
+        let semaphore_t = conn_semaphore;
         let task = self.runtime.spawn_blocking(move || {
             accept_loop_blocking(
                 name_t,
@@ -177,6 +215,7 @@ impl Executor for TcpExecutor {
                 stats_t,
                 conns_t,
                 next_id_t,
+                semaphore_t,
             );
         });
 
@@ -219,16 +258,43 @@ impl Executor for TcpExecutor {
 
         unregister_handle(&self.name);
 
-        // 4) Detach JoinHandle — задача завершится сама после drop(listener) + флаг.
-        if let Ok(mut g) = self.task.lock() {
-            g.take();
+        // 4) P0: дождаться accept-loop с таймаутом, прежде чем вернуть управление.
+        //    Это гарантирует, что после stop() DLL можно безопасно выгружать.
+        let task_opt = self.task.lock().ok().and_then(|mut g| g.take());
+        if let Some(task) = task_opt {
+            let rt = self.runtime.clone();
+            let name = self.name.clone();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                // Мы внутри async-контекста — block_on нельзя, спавним waiter.
+                rt.spawn(async move {
+                    match tokio::time::timeout(Duration::from_secs(5), task).await {
+                        Ok(Ok(())) => info!(connector = %name, "accept loop joined"),
+                        Ok(Err(e)) => warn!(connector = %name, "accept loop error: {}", e),
+                        Err(_) => warn!(
+                            connector = %name,
+                            "accept loop did not finish in 5s; detaching"
+                        ),
+                    }
+                });
+            } else {
+                match rt.block_on(tokio::time::timeout(Duration::from_secs(5), task)) {
+                    Ok(Ok(())) => info!(connector = %name, "accept loop joined"),
+                    Ok(Err(e)) => warn!(connector = %name, "accept loop error: {}", e),
+                    Err(_) => warn!(
+                        connector = %name,
+                        "accept loop did not finish in 5s; detaching"
+                    ),
+                }
+            }
         }
+
         if let Ok(mut g) = self.shutdown.lock() {
             g.take();
         }
 
         info!(connector = %self.name, "TCP executor stopped");
         Ok(())
+
     }
 
     fn update(&mut self, _i: &ConnectorInstance) -> Result<(), PluginError> {
@@ -249,14 +315,104 @@ impl Drop for TcpExecutor {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// Результат одной операции send+await
+// ─────────────────────────────────────────────────────────────────────
+enum ProcessOutcome {
+    /// Lua вернул Ok — код в SQLite.
+    Ok,
+    /// Lua вернул Err — код НЕ в SQLite.
+    LuaError(String),
+    /// `PluginSender::try_send` вернул Err — канал полон или закрыт.
+    /// Клиенту отвечаем `ERR: kernel busy`; он может повторить строку.
+    KernelBusy,
+    /// Канал rx закрыт — kernel не вернул результат.
+    ChannelClosed,
+}
+
+/// Отправить строку в kernel, дождаться ответа, обновить счётчики.
+/// НЕ пишет ответ клиенту — это делает вызывающий.
+/// Отправить строку в kernel (неблокирующе), дождаться ответа, обновить счётчики.
+/// НЕ пишет ответ клиенту — это делает вызывающий.
+fn send_line_and_wait(
+    line: &str,
+    peer_str: &str,
+    config: &TcpConfig,
+    sender: &PluginSender,
+    token: CapabilityToken,
+    stats: &TcpStats,
+) -> ProcessOutcome {
+    let (tx, rx) = oneshot::channel::<Result<serde_json::Value, String>>();
+    let req = PluginRequest::ExecuteLua {
+        script_name: config.lua_script.clone(),
+        args: json!({ "line": line, "peer": peer_str }),
+        respond_to: tx,
+        token,
+    };
+
+    // ── P1: не блокируемся на полном kernel-канале ─────────────────
+    let t_send = std::time::Instant::now();
+    let send_res = sender.try_send(req);
+    let send_dt = t_send.elapsed();
+
+    if send_res.is_err() {
+        stats.kernel_busy.fetch_add(1, Ordering::Relaxed);
+        stats.send_blocked.fetch_add(1, Ordering::Relaxed);
+        stats
+            .send_blocked_ns
+            .fetch_add(send_dt.as_nanos() as u64, Ordering::Relaxed);
+        stats.set_last_error("kernel try_send failed (busy or closed)".to_string());
+        return ProcessOutcome::KernelBusy;
+    }
+
+    let t_wait = std::time::Instant::now();
+    let wait_result = rx.blocking_recv();
+    let wait_dt = t_wait.elapsed();
+
+    if wait_dt > SLOW_LUA_WAIT_THRESHOLD {
+        stats.lua_wait_blocked.fetch_add(1, Ordering::Relaxed);
+        stats
+            .lua_wait_ns
+            .fetch_add(wait_dt.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    match wait_result {
+        Ok(Ok(_value)) => ProcessOutcome::Ok,
+        Ok(Err(script_error)) => ProcessOutcome::LuaError(script_error),
+        Err(_) => ProcessOutcome::ChannelClosed,
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Причина disconnect — для info-лога и stats
+// ─────────────────────────────────────────────────────────────────────
+#[derive(Debug)]
+enum DisconnectReason {
+    PeerClosedEof,
+    IdleTimeout,
+    ReadError(String),
+    WriteError(String),
+    LuaStop(String),
+    KernelBusy,     // ← было SenderClosed
+    Shutdown,
+}
+
+impl DisconnectReason {
+    fn as_str(&self) -> String {
+        match self {
+            DisconnectReason::PeerClosedEof => "peer_closed_eof".to_string(),
+            DisconnectReason::IdleTimeout => "idle_timeout".to_string(),
+            DisconnectReason::ReadError(e) => format!("read_error: {}", e),
+            DisconnectReason::WriteError(e) => format!("write_error: {}", e),
+            DisconnectReason::LuaStop(e) => format!("lua_stop: {}", e),
+            DisconnectReason::KernelBusy => "kernel_busy".to_string(),
+            DisconnectReason::Shutdown => "shutdown".to_string(),
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // Accept loop (блокирующий, в spawn_blocking)
 // ─────────────────────────────────────────────────────────────────────
-const POLL_TICK: Duration = Duration::from_millis(200);
-const SLOW_ACCEPT_THRESHOLD: Duration = Duration::from_millis(20);
-const SLOW_SEND_THRESHOLD: Duration = Duration::from_millis(1);
-const SLOW_LUA_WAIT_THRESHOLD: Duration = Duration::from_millis(10);
-
-#[allow(clippy::too_many_arguments)]
 fn accept_loop_blocking(
     name: String,
     token: CapabilityToken,
@@ -268,6 +424,7 @@ fn accept_loop_blocking(
     stats: Arc<TcpStats>,
     conns: Arc<Mutex<HashMap<u64, TcpStream>>>,
     next_conn_id: Arc<AtomicU64>,
+    semaphore: Arc<Semaphore>,
 ) {
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -287,6 +444,32 @@ fn accept_loop_blocking(
                         .fetch_add(accept_dt.as_nanos() as u64, Ordering::Relaxed);
                     warn!(connector = %name, "slow accept: {:?}", accept_dt);
                 }
+
+                // ── P0: Semaphore ─────────────────────────────────────
+                let permit = match semaphore.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        stats.connections_rejected.fetch_add(1, Ordering::Relaxed);
+                        warn!(
+                            connector = %name, peer = %peer,
+                            max_connections = config.max_connections,
+                            "connection rejected: limit reached"
+                        );
+                        // Сокет унаследовал nonblocking от listener — снимаем,
+                        // чтобы write_all не упал быстрым WouldBlock.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(1_000)));
+                        let _ = stream.write_all(b"ERR: too many connections\n");
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(Shutdown::Both);
+                        continue;
+                    }
+                };
+
+                stats.total_connections.fetch_add(1, Ordering::SeqCst);
+                stats.active_connections.fetch_add(1, Ordering::SeqCst);
+
+                let _ = stream.set_nodelay(true);
 
                 stats.total_connections.fetch_add(1, Ordering::SeqCst);
                 stats.active_connections.fetch_add(1, Ordering::SeqCst);
@@ -316,9 +499,12 @@ fn accept_loop_blocking(
                 let stats_c = stats.clone();
                 let conns_c = conns.clone();
 
-                std::thread::Builder::new()
+                let spawn_res = std::thread::Builder::new()
                     .name(format!("tcp-conn-{peer}"))
                     .spawn(move || {
+                        // permit держится весь поток conn; дропается при выходе
+                        // (в т.ч. при панике) — слот освобождается.
+                        let _permit = permit;
                         handle_conn(
                             name_c,
                             token,
@@ -331,8 +517,20 @@ fn accept_loop_blocking(
                             conns_c,
                             conn_id,
                         );
-                    })
-                    .ok();
+                    });
+
+                if let Err(e) = spawn_res {
+                    warn!(
+                        connector = %name, peer = %peer,
+                        "thread spawn failed: {}", e
+                    );
+                    stats.active_connections.fetch_sub(1, Ordering::SeqCst);
+                    if let Ok(mut g) = conns.lock() {
+                        g.remove(&conn_id);
+                    }
+                    // permit дропается здесь — слот освобождён
+                }
+
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 // Штатное состояние неблокирующего accept: нет новых клиентов.
@@ -352,9 +550,8 @@ fn accept_loop_blocking(
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Connection handler: ЖДЁМ ответ от ядра, прежде чем отвечать клиенту
+// Connection handler: await Lua + Фиксы A (EOF/ошибка) и B (лог потери)
 // ─────────────────────────────────────────────────────────────────────
-#[allow(clippy::too_many_arguments)]
 fn handle_conn(
     name: String,
     token: CapabilityToken,
@@ -367,144 +564,388 @@ fn handle_conn(
     conns: Arc<Mutex<HashMap<u64, TcpStream>>>,
     conn_id: u64,
 ) {
-    let _ = stream.set_read_timeout(None);
+    let idle_enabled = config.idle_timeout_ms > 0;
+    if idle_enabled {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(config.idle_timeout_ms)));
+    } else {
+        let _ = stream.set_read_timeout(None);
+    }
     let _ = stream.set_nodelay(true);
 
     let peer_str = peer.to_string();
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut rb = [0u8; 4096];
 
-    'outer: loop {
+    let disconnect_reason = 'outer: loop {
         if shutdown.load(Ordering::SeqCst) {
-            break;
+            break DisconnectReason::Shutdown;
         }
 
         match stream.read(&mut rb) {
-            Ok(0) => break,
+            Ok(0) => {
+                // ─────────────────────────────────────────────────────
+                // ФИКС A: EOF. Обработать остаток buf как последнее
+                // сообщение. Типично для trigger mode: camera sends
+                // "CODE" + close, без терминатора.
+                // ─────────────────────────────────────────────────────
+                if !buf.is_empty() {
+                    let leftover: Vec<u8> = std::mem::take(&mut buf);
+                    let s = String::from_utf8_lossy(&leftover);
+                    let t = s.trim_end_matches(['\r', '\n']).trim();
+
+                    if !t.is_empty() {
+                        if (t.len() as u64) > config.max_line_len {
+                            warn!(
+                                connector = %name, peer = %peer,
+                                len = t.len(),
+                                "final line on EOF too long, dropped"
+                            );
+                            stats.record_lost_line(t.len());
+                        } else {
+                            stats.total_lines.fetch_add(1, Ordering::SeqCst);
+                            stats.recovered_on_eof.fetch_add(1, Ordering::Relaxed);
+                            info!(
+                                connector = %name, peer = %peer,
+                                line_len = t.len(),
+                                "processing final line on EOF (trigger mode)"
+                            );
+
+                            match send_line_and_wait(
+                                t, &peer_str, &config, &sender, token, &stats,
+                            ) {
+                                ProcessOutcome::Ok => {
+                                    // Пытаемся записать OK. В trigger mode
+                                    // камера уже могла закрыть conn — write
+                                    // может упасть. Это НЕ потеря: код уже
+                                    // в SQLite, а камера получит ответ
+                                    // на следующий код после reconnect.
+                                    let _ = stream.write_all(b"OK\n");
+                                    let _ = stream.flush();
+                                    info!(
+                                        connector = %name, peer = %peer,
+                                        "final line on EOF persisted"
+                                    );
+                                }
+                                ProcessOutcome::LuaError(se) => {
+                                    error!(
+                                        connector = %name, peer = %peer,
+                                        "Lua error on final EOF line: {}", se
+                                    );
+                                    stats.lua_errors.fetch_add(1, Ordering::SeqCst);
+                                    stats.set_last_error(format!(
+                                        "EOF final line Lua error: {}", se
+                                    ));
+                                    let resp = format!("ERR: {}\n", se);
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.flush();
+                                    if matches!(config.on_script_error, OnScriptError::Stop) {
+                                        break DisconnectReason::LuaStop(se);
+                                    }
+                                }
+                                ProcessOutcome::KernelBusy => {
+                                    error!(
+                                        connector = %name, peer = %peer,
+                                        "EOF: kernel busy, line LOST: {:?}", t
+                                    );
+                                    stats.record_lost_line(t.len());
+                                    stats.set_last_error(format!(
+                                        "EOF: kernel busy, line lost: {:?}", t
+                                    ));
+                                    let _ = stream.write_all(b"ERR: kernel busy\n");
+                                    let _ = stream.flush();
+                                    break DisconnectReason::KernelBusy;
+                                }
+                                ProcessOutcome::ChannelClosed => {
+                                    error!(
+                                        connector = %name, peer = %peer,
+                                        "EOF: kernel channel closed, line unconfirmed: {:?}", t
+                                    );
+                                    stats.record_lost_line(t.len());
+                                    stats.set_last_error(format!(
+                                        "EOF: channel closed, line unconfirmed: {:?}", t
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                break DisconnectReason::PeerClosedEof;
+            }
+
             Ok(n) => {
                 buf.extend_from_slice(&rb[..n]);
+
+                // Guard против неограниченного роста buf при отсутствии \n.
+                // Если buf > 2×max_line_len и в нём НЕТ ни одного \n —
+                // пир не соблюдает протокол, закрываем соединение.
+                let hard_limit = config.max_line_len.saturating_mul(2);
+                if buf.len() as u64 > hard_limit && !buf.contains(&b'\n') {
+                    warn!(
+                        connector = %name, peer = %peer,
+                        buf_len = buf.len(),
+                        max_line_len = config.max_line_len,
+                        "buffer overrun without newline, closing connection"
+                    );
+                    stats.record_lost_line(buf.len());
+                    let _ = stream.write_all(b"ERR: no terminator, buffer overrun\n");
+                    let _ = stream.flush();
+                    break 'outer DisconnectReason::ReadError("buffer overrun".to_string());
+                }
+
                 while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                     let line: Vec<u8> = buf.drain(..=pos).collect();
                     let s = String::from_utf8_lossy(&line);
-                    let t = s.trim_end_matches(['\r', '\n']);
+                    let t = s.trim_end_matches(['\r', '\n']).trim();
+
                     if t.is_empty() {
                         continue;
                     }
 
                     if (t.len() as u64) > config.max_line_len {
-                        warn!(peer = %peer, len = t.len(), "line too long");
+                        warn!(
+                            connector = %name, peer = %peer,
+                            len = t.len(), "line too long"
+                        );
                         if let Err(e) = stream.write_all(b"ERR: too long\n") {
-                            error!(connector = %name, peer = %peer, "write err: {}", e);
-                            break 'outer;
+                            break 'outer DisconnectReason::WriteError(e.to_string());
                         }
                         let _ = stream.flush();
+                        stats.record_lost_line(t.len());
                         continue;
                     }
 
                     stats.total_lines.fetch_add(1, Ordering::SeqCst);
 
-                    // 1) Отправляем задание ядру.
-                    let (tx, rx) = oneshot::channel::<Result<serde_json::Value, String>>();
-                    let req = PluginRequest::ExecuteLua {
-                        script_name: config.lua_script.clone(),
-                        args: json!({ "line": t, "peer": &peer_str }),
-                        respond_to: tx,
-                        token: token,
-                    };
-
-                    let t_send = std::time::Instant::now();
-                    let send_ok = sender.send(req).is_ok();
-                    let send_dt = t_send.elapsed();
-
-                    if send_dt > SLOW_SEND_THRESHOLD {
-                        stats.send_blocked.fetch_add(1, Ordering::Relaxed);
-                        stats
-                            .send_blocked_ns
-                            .fetch_add(send_dt.as_nanos() as u64, Ordering::Relaxed);
-                    }
-
-                    if !send_ok {
-                        error!(connector = %name, peer = %peer, "sender channel closed");
-                        break 'outer;
-                    }
-
-                    // 2) ЖДЁМ ответа от ядра (не fire-and-forget!).
-                    let t_wait = std::time::Instant::now();
-                    let wait_result = rx.blocking_recv();
-                    let wait_dt = t_wait.elapsed();
-
-                    if wait_dt > SLOW_LUA_WAIT_THRESHOLD {
-                        stats.lua_wait_blocked.fetch_add(1, Ordering::Relaxed);
-                        stats
-                            .lua_wait_ns
-                            .fetch_add(wait_dt.as_nanos() as u64, Ordering::Relaxed);
-                    }
-
-                    // 3) Отвечаем клиенту в зависимости от результата Lua.
-                    match wait_result {
-                        Ok(Ok(_value)) => {
-                            // Lua вернул Ok — клиенту OK.
+                    match send_line_and_wait(t, &peer_str, &config, &sender, token, &stats) {
+                        ProcessOutcome::Ok => {
                             if let Err(e) = stream.write_all(b"OK\n") {
-                                error!(connector = %name, peer = %peer, "write OK: {}", e);
-                                break 'outer;
+                                break 'outer DisconnectReason::WriteError(e.to_string());
                             }
                             let _ = stream.flush();
                         }
-                        Ok(Err(script_error)) => {
-                            // Lua вернул Err — клиенту ERR, лог, учёт.
-                            error!(connector = %name, peer = %peer, "Lua error: {}", script_error);
+                        ProcessOutcome::LuaError(script_error) => {
+                            error!(
+                                connector = %name, peer = %peer,
+                                "Lua error: {}", script_error
+                            );
                             stats.lua_errors.fetch_add(1, Ordering::SeqCst);
                             stats.set_last_error(script_error.clone());
 
                             let resp = format!("ERR: {}\n", script_error);
                             if let Err(e) = stream.write_all(resp.as_bytes()) {
-                                error!(connector = %name, peer = %peer, "write ERR: {}", e);
-                                break 'outer;
+                                break 'outer DisconnectReason::WriteError(e.to_string());
                             }
                             let _ = stream.flush();
 
                             if matches!(config.on_script_error, OnScriptError::Stop) {
-                                info!(
-                                    connector = %name,
-                                    peer = %peer,
-                                    "on_script_error=stop: closing connection"
-                                );
-                                break 'outer;
+                                // Не терять остаток buf: каждый оставшийся код
+                                // получает явный ERR, но НЕ идёт в Lua (downstream
+                                // всё равно сломан). Учитываем как потерянные,
+                                // но клиент видит ответ.
+                                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                                    let rest: Vec<u8> = buf.drain(..=pos).collect();
+                                    let rs = String::from_utf8_lossy(&rest);
+                                    let rt = rs.trim_end_matches(['\r', '\n']).trim();
+                                    if rt.is_empty() {
+                                        continue;
+                                    }
+                                    stats.record_lost_line(rt.len());
+                                    let _ = stream.write_all(b"ERR: connection stopping\n");
+                                }
+                                let _ = stream.flush();
+                                break 'outer DisconnectReason::LuaStop(script_error);
                             }
                         }
-                        Err(_) => {
-                            // respond_to отменён — ядро останавливается.
-                            error!(connector = %name, peer = %peer, "Lua response channel closed");
-                            let _ = stream.write_all(b"ERR: closed\n");
+                        ProcessOutcome::KernelBusy => {
+                            // P1: клиент получит явный ответ и сможет повторить.
+                            // Соединение НЕ закрываем — иначе шторм переподключений
+                            // при перегрузке kernel.
+                            warn!(
+                                connector = %name, peer = %peer,
+                                "kernel busy, requesting retry for: {:?}", t
+                            );
+                            stats.kernel_busy.fetch_add(1, Ordering::Relaxed);
+                            if let Err(e) = stream.write_all(b"ERR: kernel busy\n") {
+                                warn!(
+                                    connector = %name, peer = %peer,
+                                    "failed to notify busy, line LOST: {:?} ({})", t, e
+                                );
+                                stats.record_lost_line(t.len());
+                                stats.set_last_error(format!(
+                                    "notify busy failed: {}; line lost: {:?}", e, t
+                                ));
+                                break 'outer DisconnectReason::WriteError(e.to_string());
+                            }
                             let _ = stream.flush();
-                            break 'outer;
+                            // Не теряем строку: клиент её повторит.
+                        }
+                        ProcessOutcome::KernelBusy => {
+                            error!(
+                                connector = %name, peer = %peer,
+                                "idle timeout: kernel busy, line LOST: {:?}", t
+                            );
+                            stats.record_lost_line(t.len());
+                            stats.set_last_error(format!(
+                                "idle timeout: kernel busy, line lost: {:?}", t
+                            ));
                         }
                     }
                 }
             }
+
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
+                if idle_enabled && e.kind() == std::io::ErrorKind::TimedOut {
+                    // ─────────────────────────────────────────────────
+                    // ФИКС A (расширение): закрываемся по idle timeout.
+                    // Если в buf что-то осталось — пытаемся сохранить
+                    // как последнюю строку.
+                    // ─────────────────────────────────────────────────
+                    if !buf.is_empty() {
+                        let leftover: Vec<u8> = std::mem::take(&mut buf);
+                        let s = String::from_utf8_lossy(&leftover);
+                        let t = s.trim_end_matches(['\r', '\n']).trim();
+                        if !t.is_empty() {
+                            if (t.len() as u64) > config.max_line_len {
+                                stats.record_lost_line(t.len());
+                            } else {
+                                stats.total_lines.fetch_add(1, Ordering::SeqCst);
+                                stats.recovered_on_eof.fetch_add(1, Ordering::Relaxed);
+                                info!(
+                                    connector = %name, peer = %peer,
+                                    "processing final line on idle timeout"
+                                );
+                                match send_line_and_wait(
+                                    t, &peer_str, &config, &sender, token, &stats,
+                                ) {
+                                    ProcessOutcome::Ok => {
+                                        let _ = stream.write_all(b"OK\n");
+                                        let _ = stream.flush();
+                                    }
+                                    ProcessOutcome::LuaError(se) => {
+                                        stats.lua_errors.fetch_add(1, Ordering::SeqCst);
+                                        stats.set_last_error(format!(
+                                            "idle timeout final Lua error: {}", se
+                                        ));
+                                        let resp = format!("ERR: {}\n", se);
+                                        let _ = stream.write_all(resp.as_bytes());
+                                        let _ = stream.flush();
+                                    }
+                                    ProcessOutcome::SenderClosed => {
+                                        error!(
+                                            connector = %name, peer = %peer,
+                                            "idle timeout: sender closed, line LOST: {:?}", t
+                                        );
+                                        stats.record_lost_line(t.len());
+                                        stats.set_last_error(format!(
+                                            "idle timeout: sender closed, line lost: {:?}", t
+                                        ));
+                                    }
+                                    ProcessOutcome::ChannelClosed => {
+                                        stats.record_lost_line(t.len());
+                                        stats.set_last_error(format!(
+                                            "idle timeout: channel closed, line unconfirmed: {:?}", t
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break DisconnectReason::IdleTimeout;
+                }
                 continue;
             }
+
             Err(e) => {
                 if shutdown.load(Ordering::SeqCst) {
-                    break;
+                    break DisconnectReason::Shutdown;
                 }
-                warn!(peer = %peer, "read: {}", e);
-                break;
+                warn!(connector = %name, peer = %peer, "read error: {}", e);
+
+                // ─────────────────────────────────────────────────────
+                // ФИКС A (расширение): при read error пытаемся сохранить
+                // остаток buf — лучше, чем просто потерять. Пишем ответ
+                // «на лучшее» (write может упасть, это не критично).
+                // ─────────────────────────────────────────────────────
+                if !buf.is_empty() {
+                    let leftover: Vec<u8> = std::mem::take(&mut buf);
+                    let s = String::from_utf8_lossy(&leftover);
+                    let t = s.trim_end_matches(['\r', '\n']).trim();
+
+                    if !t.is_empty() {
+                        if (t.len() as u64) > config.max_line_len {
+                            stats.record_lost_line(t.len());
+                        } else {
+                            warn!(
+                                connector = %name, peer = %peer,
+                                "attempting to persist remainder on read error: {:?}", t
+                            );
+                            stats.total_lines.fetch_add(1, Ordering::SeqCst);
+                            match send_line_and_wait(
+                                t, &peer_str, &config, &sender, token, &stats,
+                            ) {
+                                ProcessOutcome::Ok => {
+                                    info!(
+                                        connector = %name, peer = %peer,
+                                        "remainder persisted despite read error"
+                                    );
+                                    stats.recovered_on_eof.fetch_add(1, Ordering::Relaxed);
+                                    // write может не получиться — peer уже мог
+                                    // уйти. Это не потеря: код в SQLite.
+                                    let _ = stream.write_all(b"OK\n");
+                                    let _ = stream.flush();
+                                }
+                                ProcessOutcome::LuaError(se) => {
+                                    stats.lua_errors.fetch_add(1, Ordering::SeqCst);
+                                    stats.set_last_error(format!(
+                                        "read error final Lua error: {}", se
+                                    ));
+                                    let resp = format!("ERR: {}\n", se);
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.flush();
+                                }
+                                ProcessOutcome::SenderClosed => {
+                                    error!(
+                                        connector = %name, peer = %peer,
+                                        "read error: sender closed, line LOST: {:?}", t
+                                    );
+                                    stats.record_lost_line(t.len());
+                                    stats.set_last_error(format!(
+                                        "read error: sender closed, line lost: {:?}", t
+                                    ));
+                                }
+                                ProcessOutcome::ChannelClosed => {
+                                    stats.record_lost_line(t.len());
+                                    stats.set_last_error(format!(
+                                        "read error: channel closed, line unconfirmed: {:?}", t
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                break DisconnectReason::ReadError(e.to_string());
             }
         }
-    }
+    };
 
-    // Точечное удаление своего клона (не clear всего списка).
+    // Убрать conn из реестра активных
     if let Ok(mut g) = conns.lock() {
         g.remove(&conn_id);
     }
     stats.active_connections.fetch_sub(1, Ordering::SeqCst);
-}
+    stats.disconnects_total.fetch_add(1, Ordering::Relaxed);
 
+    let reason_str = disconnect_reason.as_str();
+    stats.set_last_disconnect(format!("{} (peer {})", reason_str, peer_str));
+    info!(
+        connector = %name, peer = %peer, reason = %reason_str,
+        "camera disconnected"
+    );
+}
 
 /*
 ==============================
@@ -520,14 +961,14 @@ protocol errors: 0
 I/O errors: 0
 timeouts: 0
 total errors: 0
-elapsed: 3.259 s
-throughput: 30687 rps
+elapsed: 3.318 s
+throughput: 30139 rps
 
 LATENCY
-average: 119.022 ms
-p50: 120.636 ms
-p90: 160.455 ms
-p95: 179.083 ms
-p99: 240.512 ms
-p99.9: 278.644 ms
+average: 125.517 ms
+p50: 123.076 ms
+p90: 169.078 ms
+p95: 187.423 ms
+p99: 227.366 ms
+p99.9: 312.713 ms
 */

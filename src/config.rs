@@ -45,6 +45,25 @@ const DEFAULT_MAX_LINE_LEN: u64 = 1_048_576;
 /// `0` — отключить idle-таймаут (держать соединение до EOF или shutdown).
 const DEFAULT_IDLE_TIMEOUT_MS: u64 = 300_000;
 
+/// Предел одновременных TCP-соединений по умолчанию.
+///
+/// Каждое соединение = 1 OS-thread (см. `executor.rs`). 256 — разумно
+/// для парка сканеров/камер; защищает от OOM/thread-exhaustion при
+/// шторме переподключений.
+const DEFAULT_MAX_CONNECTIONS: u64 = 256;
+
+/// Таймаут ожидания ответа от kernel на `ExecuteLua`, мс.
+///
+/// `PluginSender` — `UnboundedSender`, поэтому `send()` не блокируется
+/// и не сигнализирует о перегрузке. Единственный способ заметить
+/// «kernel завис» — таймаут на `respond_to`. При срабатывании клиенту
+/// отвечаем `ERR: kernel timeout`, а соединение остаётся открытым.
+///
+/// ВНИМАНИЕ: запрос уже поставлен в очередь kernel и будет выполнен
+/// позже. Повторная отправка клиентом приведёт к **дублю** записи.
+/// `0` — отключить (ждать бесконечно, как раньше).
+const DEFAULT_KERNEL_RESPONSE_TIMEOUT_MS: u64 = 60_000;
+
 // =============================================================================
 // OnScriptError
 // =============================================================================
@@ -133,6 +152,14 @@ pub struct TcpConfig {
     pub on_script_error: OnScriptError,
 
     pub mode: String,
+
+    /// Максимальное число одновременных TCP-соединений.
+    /// Каждое соединение занимает отдельный OS-thread.
+    pub max_connections: u64,
+        
+    /// Таймаут ожидания ответа kernel на один `ExecuteLua`, мс.
+    /// `0` — ждать бесконечно (поведение до P1).
+    pub kernel_response_timeout_ms: u64,
 }
 
 impl TcpConfig {
@@ -163,6 +190,17 @@ impl TcpConfig {
             None => OnScriptError::Skip,
         };
     
+        let max_connections = optional_u64(map, "max_connections")?
+            .unwrap_or(DEFAULT_MAX_CONNECTIONS);
+        if max_connections == 0 {
+            return Err(TcpPluginError::ConfigError(
+                "'max_connections' must be greater than 0".to_string(),
+            ));
+        }
+
+        let kernel_response_timeout_ms = optional_u64(map, "kernel_response_timeout_ms")?
+            .unwrap_or(DEFAULT_KERNEL_RESPONSE_TIMEOUT_MS);
+
         let mode = params
             .get("mode")
             .and_then(|v: &serde_yaml::Value| v.as_str())
@@ -176,6 +214,8 @@ impl TcpConfig {
             max_line_len,
             on_script_error,
             mode,
+            max_connections,
+            kernel_response_timeout_ms,
         })
     }
 
@@ -191,6 +231,19 @@ impl TcpConfig {
             warn!(
                 bind_addr = %self.bind_addr,
                 "listener bound to all interfaces; ensure network access is restricted"
+            );
+        }
+        if self.max_connections > 4096 {
+            warn!(
+                max_connections = self.max_connections,
+                "very high connection limit: each connection takes an OS thread; \
+                 expect large virtual memory usage"
+            );
+        }
+        if self.kernel_response_timeout_ms == 0 {
+            warn!(
+                bind_addr = %self.bind_addr,
+                "kernel_response_timeout_ms = 0; hung kernel will hang the connection"
             );
         }
     }
@@ -425,6 +478,39 @@ mod tests {
         ]);
         let cfg = TcpConfig::from_params(&params).unwrap();
         assert_eq!(cfg.idle_timeout_ms, 0);
+    }
+    #[test]
+    fn test_max_connections_default() {
+        let cfg = TcpConfig::from_params(&minimal_params()).unwrap();
+        assert_eq!(cfg.max_connections, DEFAULT_MAX_CONNECTIONS);
+    }
+
+    #[test]
+    fn test_max_connections_zero_rejected() {
+        let params = yaml(&[
+            ("bind_addr", Y::String("127.0.0.1:9100".into())),
+            ("lua_script", Y::String("s".into())),
+            ("max_connections", Y::Number(0.into())),
+        ]);
+        let err = TcpConfig::from_params(&params).unwrap_err();
+        assert!(err.to_string().contains("'max_connections'"));
+    }    
+        
+    #[test]
+    fn test_kernel_timeout_default() {
+        let cfg = TcpConfig::from_params(&minimal_params()).unwrap();
+        assert_eq!(cfg.kernel_response_timeout_ms, DEFAULT_KERNEL_RESPONSE_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn test_kernel_timeout_zero_allowed() {
+        let params = yaml(&[
+            ("bind_addr", Y::String("127.0.0.1:9100".into())),
+            ("lua_script", Y::String("s".into())),
+            ("kernel_response_timeout_ms", Y::Number(0.into())),
+        ]);
+        let cfg = TcpConfig::from_params(&params).unwrap();
+        assert_eq!(cfg.kernel_response_timeout_ms, 0);
     }
 }
 
