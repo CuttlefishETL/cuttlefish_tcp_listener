@@ -62,7 +62,7 @@ const DEFAULT_MAX_CONNECTIONS: u64 = 256;
 /// ВНИМАНИЕ: запрос уже поставлен в очередь kernel и будет выполнен
 /// позже. Повторная отправка клиентом приведёт к **дублю** записи.
 /// `0` — отключить (ждать бесконечно, как раньше).
-const DEFAULT_KERNEL_RESPONSE_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_KERNEL_RESPONSE_TIMEOUT_MS: u64 = 0;
 
 // =============================================================================
 // OnScriptError
@@ -242,10 +242,12 @@ impl TcpConfig {
                  expect large virtual memory usage"
             );
         }
-        if self.kernel_response_timeout_ms == 0 {
+        if self.kernel_response_timeout_ms > 0 {
             warn!(
                 bind_addr = %self.bind_addr,
-                "kernel_response_timeout_ms = 0; hung kernel will hang the connection"
+                timeout_ms = self.kernel_response_timeout_ms,
+                "kernel_response_timeout_ms > 0: each request uses spawn_blocking; \
+                 this adds per-request overhead on hot paths"
             );
         }
     }

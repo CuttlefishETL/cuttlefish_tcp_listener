@@ -344,6 +344,18 @@ enum ProcessOutcome {
 /// `PluginSender = UnboundedSender`, поэтому `send()` не блокируется
 /// и не сигнализирует о перегрузке. Единственный предохранитель —
 /// таймаут на `respond_to`.
+/// Отправить строку в kernel, дождаться ответа.
+/// НЕ пишет ответ клиенту — это делает вызывающий.
+///
+/// ВАЖНО: НЕ используем `runtime.block_on(...)` из conn-потока —
+/// на cuttlefish runtime (вероятно `current_thread` или без `enable_time`)
+/// это сериализует все 64+ conn-потоков через driver-lock, а зависший
+/// `tokio::time::timeout` держит lock навсегда → total deadlock.
+///
+/// - `kernel_response_timeout_ms = 0` (default): `rx.blocking_recv()`,
+///   без runtime, без overhead, как до P1-патча.
+/// - `kernel_response_timeout_ms > 0`: opt-in timeout через
+///   `spawn_blocking + std::sync::mpsc::recv_timeout`.
 fn send_line_and_wait(
     line: &str,
     peer_str: &str,
@@ -361,6 +373,7 @@ fn send_line_and_wait(
         token,
     };
 
+    // UnboundedSender::send не блокируется; Err — только если канал закрыт.
     if sender.send(req).is_err() {
         stats.kernel_closed.fetch_add(1, Ordering::Relaxed);
         stats.set_last_error("kernel channel closed (send failed)".to_string());
@@ -370,33 +383,48 @@ fn send_line_and_wait(
     let t_wait = std::time::Instant::now();
     let timeout_ms = config.kernel_response_timeout_ms;
 
-    let result: Result<Result<serde_json::Value, String>, _> = if timeout_ms == 0 {
-        // Legacy: ждём бесконечно.
-        rx.blocking_recv()
-    } else {
-        match runtime.block_on(async move {
-            tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await
-        }) {
-            Ok(inner) => inner,
-            Err(_elapsed) => {
-                let dt = t_wait.elapsed();
-                if dt > SLOW_LUA_WAIT_THRESHOLD {
-                    stats.lua_wait_blocked.fetch_add(1, Ordering::Relaxed);
-                    stats
-                        .lua_wait_ns
-                        .fetch_add(dt.as_nanos() as u64, Ordering::Relaxed);
-                }
-                stats.kernel_timeout.fetch_add(1, Ordering::Relaxed);
-                stats.set_last_error(format!(
-                    "kernel timeout after {}ms",
-                    timeout_ms
-                ));
-                return ProcessOutcome::KernelTimeout;
-            }
+    // ── FAST PATH: no timeout, no runtime interaction ───────────────
+    // Это дефолт. `oneshot::Receiver::blocking_recv()` блокирует
+    // только текущий std-поток, ничего не берёт у runtime.
+    if timeout_ms == 0 {
+        let wait_result = rx.blocking_recv();
+        let dt = t_wait.elapsed();
+        if dt > SLOW_LUA_WAIT_THRESHOLD {
+            stats.lua_wait_blocked.fetch_add(1, Ordering::Relaxed);
+            stats
+                .lua_wait_ns
+                .fetch_add(dt.as_nanos() as u64, Ordering::Relaxed);
         }
-    };
+        return match wait_result {
+            Ok(Ok(_value)) => ProcessOutcome::Ok,
+            Ok(Err(script_error)) => ProcessOutcome::LuaError(script_error),
+            Err(_) => ProcessOutcome::ChannelClosed,
+        };
+    }
 
+    // ── OPT-IN TIMEOUT: spawn_blocking + std::mpsc::recv_timeout ────
+    // `spawn_blocking` уходит в отдельный blocking-pool runtime,
+    // НЕ в driver. `recv_timeout` — std-примитив, runtime не трогает.
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<
+        Result<Result<serde_json::Value, String>, oneshot::error::RecvError>,
+    >();
+
+    // Если runtime уже shutdown — таска не запустится, done_tx дропнется,
+    // recv_timeout ниже вернёт Disconnected → KernelClosed. Явная проверка
+    // не нужна: spawn_blocking всегда возвращает JoinHandle, не Result.
+    //
+    // JoinHandle не сохраняем: таска сама завершится, когда:
+    //   - kernel ответит (send в done_tx вернёт Err, т.к. done_rx дропнут), либо
+    //   - kernel закроет respond_to (blocking_recv вернёт Err), либо
+    //   - runtime окончательно остановится.
+    let _blocking_task = runtime.spawn_blocking(move || {
+        let r = rx.blocking_recv();
+        let _ = done_tx.send(r);
+    });
+
+    let wait_result = done_rx.recv_timeout(Duration::from_millis(timeout_ms));
     let dt = t_wait.elapsed();
+
     if dt > SLOW_LUA_WAIT_THRESHOLD {
         stats.lua_wait_blocked.fetch_add(1, Ordering::Relaxed);
         stats
@@ -404,10 +432,24 @@ fn send_line_and_wait(
             .fetch_add(dt.as_nanos() as u64, Ordering::Relaxed);
     }
 
-    match result {
-        Ok(Ok(_value)) => ProcessOutcome::Ok,
-        Ok(Err(script_error)) => ProcessOutcome::LuaError(script_error),
-        Err(_) => ProcessOutcome::ChannelClosed,
+    match wait_result {
+        Ok(Ok(Ok(_value))) => ProcessOutcome::Ok,
+        Ok(Ok(Err(script_error))) => ProcessOutcome::LuaError(script_error),
+        Ok(Err(_recv_error)) => ProcessOutcome::ChannelClosed,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // Blocking-таска продолжает висеть в пуле, но её результат
+            // никому не нужен (done_rx дропнут) — send() на её стороне
+            // просто вернёт Err и таска завершится.
+            stats.kernel_timeout.fetch_add(1, Ordering::Relaxed);
+            stats.set_last_error(format!("kernel timeout after {}ms", timeout_ms));
+            ProcessOutcome::KernelTimeout
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            // Blocking-таска упала или была отменена до отправки результата.
+            // Считаем как kernel closed — канал между нами и kernel порвался.
+            stats.kernel_closed.fetch_add(1, Ordering::Relaxed);
+            ProcessOutcome::KernelClosed
+        }
     }
 }
 

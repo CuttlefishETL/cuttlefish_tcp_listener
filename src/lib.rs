@@ -432,7 +432,7 @@ impl Plugin for TcpPlugin {
                         "Timeout waiting for kernel response to ExecuteLua, ms \
                          (0 = wait forever)",
                     )
-                    .default(serde_yaml::Value::Number(60_000.into()))
+                    .default(serde_yaml::Value::Number(0.into()))
                     .min(0.0)
                     .order(5),
             )            
