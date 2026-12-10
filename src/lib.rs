@@ -230,9 +230,12 @@ unsafe fn handle_stats(connector: &TcpConnector) -> *mut c_void {
         "active_connections": stats.active_connections.load(Ordering::SeqCst),
         "lua_errors":         stats.lua_errors.load(Ordering::SeqCst),
 
-        // P0/P1: reject и busy
+        // P0: reject по лимиту коннектов
         "connections_rejected": stats.connections_rejected.load(Ordering::Relaxed),
-        "kernel_busy":          stats.kernel_busy.load(Ordering::Relaxed),
+
+        // P1: состояние kernel
+        "kernel_closed":  stats.kernel_closed.load(Ordering::Relaxed),
+        "kernel_timeout": stats.kernel_timeout.load(Ordering::Relaxed),
 
         // потери / восстановления
         "lost_lines":        stats.lost_lines.load(Ordering::Relaxed),
@@ -243,15 +246,16 @@ unsafe fn handle_stats(connector: &TcpConnector) -> *mut c_void {
         // диагностика задержек
         "slow_accepts":     stats.slow_accepts.load(Ordering::Relaxed),
         "slow_accept_ns":   stats.slow_accept_ns.load(Ordering::Relaxed),
+        "send_blocked":     stats.send_blocked.load(Ordering::Relaxed),
+        "send_blocked_ns":  stats.send_blocked_ns.load(Ordering::Relaxed),
         "lua_wait_blocked": stats.lua_wait_blocked.load(Ordering::Relaxed),
         "lua_wait_ns":      stats.lua_wait_ns.load(Ordering::Relaxed),
 
-        // P1: состояние ядра
-        "kernel_closed":  stats.kernel_closed.load(Ordering::Relaxed),
-        "kernel_timeout": stats.kernel_timeout.load(Ordering::Relaxed),
+        // последние события
+        "last_error":             last_error,
+        "last_disconnect_reason": last_disconnect,
     }))
 }
-
 
 // =============================================================================
 // C-ABI: plugin_exports

@@ -160,6 +160,7 @@ pub struct TcpConfig {
     /// Таймаут ожидания ответа kernel на один `ExecuteLua`, мс.
     /// `0` — ждать бесконечно (поведение до P1).
     pub kernel_response_timeout_ms: u64,
+
 }
 
 impl TcpConfig {
@@ -201,6 +202,7 @@ impl TcpConfig {
         let kernel_response_timeout_ms = optional_u64(map, "kernel_response_timeout_ms")?
             .unwrap_or(DEFAULT_KERNEL_RESPONSE_TIMEOUT_MS);
 
+                  
         let mode = params
             .get("mode")
             .and_then(|v: &serde_yaml::Value| v.as_str())
